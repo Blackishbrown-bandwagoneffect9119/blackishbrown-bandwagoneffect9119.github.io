@@ -15,6 +15,8 @@ import * as Thumbnails from './thumbnails.js';
 import { parseZip, extractZipEntry } from './zip.js';
 import { renderMarkdownSafe } from './tools.js';
 import { showToast, openConfirmSheet } from './ui.js';
+import * as Hist from './nav-history.js';
+import { isInEdgeZone } from './gestures.js';
 
 const L = (vi, en) => (getLang() === 'vi' ? vi : en);
 const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
@@ -43,9 +45,9 @@ export function openViewer(item, { siblings = null, edit = false } = {}) {
   if (!ctx || !item || item.type !== 'file') return;
   const list = siblings && siblings.length ? siblings : (current?.siblings || ctx.getSiblingIds(item));
   if (current) {
-    history.replaceState({ fhViewer: true }, '', viewHash(item.id));
+    Hist.replace({ fhViewer: true }, viewHash(item.id));
   } else {
-    history.pushState({ fhViewer: true }, '', viewHash(item.id));
+    Hist.push({ fhViewer: true }, viewHash(item.id));
     pushed = true;
   }
   mount(item, { siblings: list, edit });
@@ -57,10 +59,10 @@ export function restoreFromLocation() {
   if (!id) return false;
   const item = ctx.getItem(id);
   if (!item || item.trashed || item.type !== 'file') {
-    history.replaceState(null, '', baseUrl());
+    Hist.replace({ fhRoute: true }, baseUrl());
     return false;
   }
-  history.replaceState({ fhViewer: true }, '', viewHash(id));
+  Hist.replace({ fhViewer: true }, viewHash(id));
   pushed = false;
   mount(item, { siblings: ctx.getSiblingIds(item), edit: false });
   return true;
@@ -85,7 +87,7 @@ export function closeViewer() {
       if (current && session === s && !parseHash()) teardown();
     }, 450);
   } else {
-    history.replaceState(null, '', baseUrl());
+    Hist.replace({ fhRoute: true }, baseUrl());
     teardown();
   }
 }
@@ -123,8 +125,10 @@ function parseHash() {
   }
 }
 
+// URL of the app screen underneath the viewer (e.g. "#f=<folderId>")
 function baseUrl() {
-  return window.location.pathname + window.location.search;
+  const routeHash = typeof ctx?.getRouteHash === 'function' ? ctx.getRouteHash() : '';
+  return window.location.pathname + window.location.search + routeHash;
 }
 
 function handlePopState(event) {
@@ -133,7 +137,7 @@ function handlePopState(event) {
     if (!current) return;
     if (current.dirty) {
       // Back gesture with unsaved edits: stay on the page and ask first
-      history.pushState({ fhViewer: true }, '', viewHash(current.item.id));
+      Hist.push({ fhViewer: true }, viewHash(current.item.id));
       pushed = true;
       confirmDiscard().then((ok) => {
         if (ok && current) {
@@ -148,7 +152,7 @@ function handlePopState(event) {
   }
   const item = ctx.getItem(id);
   if (!item || item.trashed || item.type !== 'file') {
-    history.replaceState(null, '', baseUrl());
+    Hist.replace({ fhRoute: true }, baseUrl());
     teardown();
     return;
   }
@@ -302,6 +306,7 @@ async function mount(item, { siblings, edit }) {
 
 function onKeyDown(e) {
   if (!current) return;
+  if (document.documentElement.classList.contains('app-locked')) return;
   if (document.querySelector('.sheet-backdrop.open')) return;
   const tag = (e.target && e.target.tagName) || '';
   if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') return;
@@ -538,6 +543,8 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
 
   const onDown = (e) => {
     if (e.target.closest('button, .player-error')) return;
+    // Leave screen-edge swipes to the global Back / Forward gesture
+    if (isInEdgeZone(e.clientX)) return;
     try { stage.setPointerCapture(e.pointerId); } catch {}
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pts.size === 2) {

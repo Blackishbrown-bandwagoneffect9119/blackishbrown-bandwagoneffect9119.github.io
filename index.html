@@ -7,7 +7,7 @@
   <meta name="description" content="Ứng dụng web PWA quản lý tệp chuyên nghiệp dành cho iPhone: đổi tên hàng loạt, xem & giải nén ZIP, sửa Markdown/JSON, tìm tệp trùng lặp SHA-256 và nén ảnh 100% cục bộ." />
 
   <!-- PWA & iOS Safari Home Screen Optimization -->
-  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <meta name="theme-color" content="#F3F5F9" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -15,10 +15,10 @@
   <meta name="apple-mobile-web-app-title" content="FilesHelper" />
   <meta name="format-detection" content="telephone=no" />
 
-  <!-- Icons -->
-  <link rel="icon" type="image/svg+xml" href="icons/favicon.svg" />
-  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png" />
-  <link rel="apple-touch-icon" sizes="180x180" href="icons/icon-180.png" />
+  <!-- Icons (served as-is from /public) -->
+  <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/icon-180.png" />
 
   <!-- Open Graph -->
   <meta property="og:title" content="FilesHelper — Pro File Manager PWA for iPhone" />
@@ -26,9 +26,9 @@
   <meta property="og:url" content="https://fileshelper.github.io/" />
   <meta property="og:type" content="website" />
 
-  <!-- Stylesheets -->
-  <link rel="stylesheet" href="css/tokens.css" />
-  <link rel="stylesheet" href="css/app.css" />
+  <!-- Stylesheets (bundled + content-hashed by Vite) -->
+  <link rel="stylesheet" href="/src/css/tokens.css" />
+  <link rel="stylesheet" href="/src/css/app.css" />
 </head>
 <body>
   <div class="app-shell">
@@ -44,8 +44,14 @@
     <div class="selection-bar" id="selection-bar" role="toolbar" aria-label="Bulk actions"></div>
 
     <!-- Frosted Glass Bottom Tab Bar -->
+    <!-- Phones: bottom tab bar. Desktop (>= 1024px): left sidebar -->
     <nav class="bottom-tabs" aria-label="Main navigation">
+      <div class="sidebar-brand">
+        <img src="/icons/icon-180.png" alt="" />
+        <span>FilesHelper</span>
+      </div>
       <div class="bottom-tabs-inner" id="bottom-tabs-inner"></div>
+      <div class="sidebar-extra" id="sidebar-extra"></div>
     </nav>
   </div>
 
@@ -63,6 +69,6 @@
   <input type="file" id="input-media" class="sr-only" accept="image/*,video/*" multiple />
   <input type="file" id="input-folder" class="sr-only" webkitdirectory directory multiple />
 
-  <script type="module" src="js/app.js"></script>
+  <script type="module" src="/src/js/app.js"></script>
 </body>
 </html>

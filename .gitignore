@@ -1,0 +1,14 @@
+# Dependencies & build output (GitHub Actions builds and deploys dist/)
+node_modules/
+dist/
+dev-dist/
+
+# A lockfile generated on this machine points at the internal Nexus registry,
+# which GitHub Actions cannot reach. Only commit one generated against
+# https://registry.npmjs.org/ (then remove this line and switch CI to `npm ci`).
+package-lock.json
+
+# Logs & OS files
+npm-debug.log*
+.DS_Store
+Thumbs.db

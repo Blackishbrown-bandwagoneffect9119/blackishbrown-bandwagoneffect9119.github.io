@@ -50,6 +50,9 @@ export const Icons = {
   notePlus: (s = 20) => svg(`<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 11.5v5"/><path d="M9.5 14h5"/>`, s),
   layers: (s = 20) => svg(`<path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/>`, s),
   shield: (s = 18) => svg(`<path d="M12 3 5 6v6c0 4.6 3 7.8 7 9 4-1.2 7-4.4 7-9V6l-7-3Z"/>`, s),
+  lock: (s = 18) => svg(`<rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.5" r="1.2" fill="currentColor" stroke="none"/>`, s),
+  faceId: (s = 22) => svg(`<path d="M4 8V6.5A2.5 2.5 0 0 1 6.5 4H8"/><path d="M16 4h1.5A2.5 2.5 0 0 1 20 6.5V8"/><path d="M20 16v1.5a2.5 2.5 0 0 1-2.5 2.5H16"/><path d="M8 20H6.5A2.5 2.5 0 0 1 4 17.5V16"/><path d="M9 9.5v1"/><path d="M15 9.5v1"/><path d="M12 9.5V13h-1"/><path d="M9.2 15.6a4 4 0 0 0 5.6 0"/>`, s),
+  backspace: (s = 22) => svg(`<path d="M9 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6-7 6-7Z"/><path d="m12.5 9.5 5 5"/><path d="m17.5 9.5-5 5"/>`, s),
 };
 
 export function categoryIcon(cat, size = 22) {

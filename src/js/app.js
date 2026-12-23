@@ -15,6 +15,11 @@ import { createZipBlob } from './zip.js';
 import { computeBatchRename, optimizeImageBlob, shareOrDownloadFiles } from './tools.js';
 import { showToast, openSheet, openActionSheet, openPromptSheet, openConfirmSheet } from './ui.js';
 import * as Viewer from './viewer.js';
+import * as Importer from './importer.js';
+import * as Lock from './lock.js';
+import * as Hist from './nav-history.js';
+import { initEdgeSwipe } from './gestures.js';
+import { registerSW } from 'virtual:pwa-register';
 
 const L = (vi, en) => (getLang() === 'vi' ? vi : en);
 
@@ -248,6 +253,173 @@ function countFolderChildren(folderId) {
   return state.allItems.filter((i) => !i.trashed && i.parentId === folderId).length;
 }
 
+// ---------- History routing: every screen change is a real history entry ----------
+// URL hash: ""            Files tab, root folder
+//           "#f=<id>"     Files tab, inside a folder
+//           "#t=<tab>"    Recents / Tools / Manage
+//           "#view=<id>"  a file page (owned by viewer.js)
+// This makes the browser Back/Forward buttons, Safari's edge swipe, Android's back
+// gesture and our own iOS Home Screen swipe all behave the same way.
+
+const ROUTE_TABS = ['files', 'recent', 'tools', 'manage'];
+
+function routeHashFor(tab, folderId) {
+  if (tab === 'files') return folderId ? `#f=${encodeURIComponent(folderId)}` : '';
+  return `#t=${tab}`;
+}
+
+function currentRouteHash() {
+  return routeHashFor(state.tab, state.currentFolderId);
+}
+
+function routeUrl(tab, folderId) {
+  return window.location.pathname + window.location.search + routeHashFor(tab, folderId);
+}
+
+function parseRouteHash(hash = window.location.hash) {
+  const h = hash || '';
+  if (/^#view=/.test(h)) return null; // handled by viewer.js
+  let m = /^#f=([^&]+)/.exec(h);
+  if (m) {
+    let id = null;
+    try { id = decodeURIComponent(m[1]); } catch {}
+    return { tab: 'files', folderId: id };
+  }
+  m = /^#t=([a-z]+)/.exec(h);
+  if (m && ROUTE_TABS.includes(m[1])) return { tab: m[1], folderId: null };
+  return { tab: 'files', folderId: null };
+}
+
+function validFolderId(id) {
+  if (!id) return null;
+  const f = state.itemsById.get(id);
+  return f && !f.trashed && f.type === 'folder' ? id : null;
+}
+
+function resetTransientUi({ clearSearch }) {
+  state.selectMode = false;
+  state.selectedIds.clear();
+  if (clearSearch) {
+    state.searchQuery = '';
+    state.searchOpen = false;
+    state.tagFilter = null;
+  }
+}
+
+/** Go to a tab / folder and record it as a new history entry. */
+function navigateTo(tab, folderId = state.currentFolderId, { replace = false } = {}) {
+  const nextFolder = tab === 'files' ? (folderId ?? null) : state.currentFolderId;
+  const same = state.tab === tab && (state.currentFolderId ?? null) === nextFolder;
+  // Remember where the user was on the screen being left
+  Hist.patchCurrent({ fhRoute: true, scrollY: window.scrollY });
+
+  const folderChanged = (state.currentFolderId ?? null) !== nextFolder;
+  state.tab = tab;
+  state.currentFolderId = nextFolder;
+  resetTransientUi({ clearSearch: folderChanged });
+
+  const url = routeUrl(tab, nextFolder);
+  if (replace || same) Hist.replace({ fhRoute: true, scrollY: 0 }, url);
+  else Hist.push({ fhRoute: true, scrollY: 0 }, url);
+
+  render();
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
+/** Rewrite the current entry to match state (after flows that change it directly). */
+function replaceRoute() {
+  Hist.replace({ ...(history.state || {}), fhRoute: true }, routeUrl(state.tab, state.currentFolderId));
+}
+
+function handleRoutePop(event) {
+  const route = parseRouteHash();
+  if (!route) return; // a "#view=" entry: viewer.js mounts the file page
+  const folderId = route.tab === 'files' ? validFolderId(route.folderId) : state.currentFolderId;
+  const changed = state.tab !== route.tab || (state.currentFolderId ?? null) !== (folderId ?? null);
+  if (!changed) return; // e.g. closing the file viewer: keep the scroll position as is
+  const folderChanged = (state.currentFolderId ?? null) !== (folderId ?? null);
+  state.tab = route.tab;
+  state.currentFolderId = folderId;
+  resetTransientUi({ clearSearch: folderChanged });
+  render();
+  const y = Number(event.state?.scrollY) || 0;
+  window.scrollTo({ top: y, behavior: 'instant' });
+}
+
+function applyInitialRoute() {
+  const hash = window.location.hash || '';
+  const viewMatch = /^#view=([^&]+)/.exec(hash);
+  if (viewMatch) {
+    // Reload on a file page: show that file's folder underneath the viewer
+    let id = null;
+    try { id = decodeURIComponent(viewMatch[1]); } catch {}
+    const file = id ? state.itemsById.get(id) : null;
+    state.tab = 'files';
+    state.currentFolderId = validFolderId(file?.parentId ?? null);
+    render();
+    return;
+  }
+  const route = parseRouteHash();
+  state.tab = route.tab;
+  if (route.tab === 'files') state.currentFolderId = validFolderId(route.folderId);
+  Hist.replace({ ...(history.state || {}), fhRoute: true }, routeUrl(state.tab, state.currentFolderId));
+  render();
+}
+
+function clickTopSheetClose() {
+  const sheets = document.querySelectorAll('.sheet-backdrop.open');
+  const top = sheets[sheets.length - 1];
+  const btn = top?.querySelector('.sheet-close-btn');
+  if (!btn) return false;
+  btn.click();
+  return true;
+}
+
+/** Back action used by the iOS Home Screen edge swipe. */
+function goBack() {
+  if (clickTopSheetClose()) return true;
+  if (Viewer.isViewerOpen()) {
+    Viewer.closeViewer();
+    return true;
+  }
+  if (state.selectMode) {
+    exitSelectMode();
+    return true;
+  }
+  if (Hist.canGoBack()) {
+    history.back();
+    return true;
+  }
+  // Opened directly on a deep link: fall back to the parent screen
+  if (state.tab === 'files' && state.currentFolderId) {
+    const cur = state.itemsById.get(state.currentFolderId);
+    navigateTo('files', validFolderId(cur?.parentId ?? null), { replace: true });
+    return true;
+  }
+  if (state.tab !== 'files') {
+    navigateTo('files', state.currentFolderId, { replace: true });
+    return true;
+  }
+  return false;
+}
+
+function goForward() {
+  if (!Hist.canGoForward()) return false;
+  history.forward();
+  return true;
+}
+
+function canSwipeBack() {
+  return Boolean(
+    document.querySelector('.sheet-backdrop.open') ||
+    Viewer.isViewerOpen() ||
+    state.selectMode ||
+    Hist.canGoBack() ||
+    state.tab !== 'files' ||
+    state.currentFolderId
+  );
+}
+
 // ---------- Layout resolution (auto "Media" layout for photo/video folders) ----------
 
 function isMediaHeavy(items) {
@@ -431,10 +603,13 @@ function renderTopNav() {
   `;
 
   el.querySelector('#btn-nav-back')?.addEventListener('click', () => {
+    // Same behaviour as the system Back button / swipe
+    if (Hist.canGoBack()) {
+      history.back();
+      return;
+    }
     const cur = state.itemsById.get(state.currentFolderId);
-    state.currentFolderId = cur?.parentId ?? null;
-    render();
-    window.scrollTo({ top: 0, behavior: 'instant' });
+    navigateTo('files', validFolderId(cur?.parentId ?? null), { replace: true });
   });
   el.querySelector('#btn-toggle-search')?.addEventListener('click', () => {
     state.searchOpen = !state.searchOpen;
@@ -462,6 +637,7 @@ function renderTopNav() {
 
 function renderMain() {
   const main = document.getElementById('main-content');
+  main.dataset.tab = state.tab;
   if (state.tab === 'files') {
     renderFilesTab(main);
   } else if (state.tab === 'recent') {
@@ -590,8 +766,7 @@ function renderFilesTab(container) {
 
   container.querySelectorAll('[data-crumb-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.currentFolderId = btn.dataset.crumbId || null;
-      render();
+      navigateTo('files', btn.dataset.crumbId || null);
     });
   });
 
@@ -921,10 +1096,17 @@ function bindItemEvents(rootEl) {
       attachLongPress(row, () => enterSelectMode(id));
     }
 
-    row.addEventListener('click', () => {
+    row.addEventListener('click', (e) => {
       if (Date.now() < suppressClickUntil) return;
       const item = state.itemsById.get(id);
       if (!item) return;
+
+      // Desktop: Ctrl/Cmd/Shift + click selects like a native file manager
+      if (!state.selectMode && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+        e.preventDefault();
+        enterSelectMode(id);
+        return;
+      }
 
       if (state.selectMode) {
         if (state.selectedIds.has(id)) state.selectedIds.delete(id);
@@ -934,13 +1116,7 @@ function bindItemEvents(rootEl) {
       }
 
       if (item.type === 'folder') {
-        state.tab = 'files';
-        state.searchQuery = '';
-        state.searchOpen = false;
-        state.tagFilter = null;
-        state.currentFolderId = item.id;
-        render();
-        window.scrollTo({ top: 0, behavior: 'instant' });
+        navigateTo('files', item.id);
       } else {
         openFile(item, { siblings: collectSiblingIds(rootEl) });
       }
@@ -1154,6 +1330,15 @@ function renderToolsTab(container) {
         ${Icons.chevronRight(16)}
       </button>
 
+      <button type="button" class="tool-card" id="tool-lock">
+        <div class="tool-icon" style="background:rgba(88,86,214,0.12);color:#4F46E5;">${Icons.lock(20)}</div>
+        <div class="tool-body">
+          <div class="tool-title">${escapeHtml(L('Khóa ứng dụng', 'App lock'))}</div>
+          <div class="tool-desc">${escapeHtml(L(`Mã 6 số hoặc ${Lock.biometricLabel()} • ${Lock.getStatusLabel()}`, `Passcode or ${Lock.biometricLabel()} • ${Lock.getStatusLabel()}`))}</div>
+        </div>
+        ${Icons.chevronRight(16)}
+      </button>
+
       <button type="button" class="tool-card" id="tool-backup-zip">
         <div class="tool-icon" style="background:rgba(36,180,126,0.13);color:#059669;">${Icons.archive(20)}</div>
         <div class="tool-body">
@@ -1174,6 +1359,7 @@ function renderToolsTab(container) {
   container.querySelector('#tool-image-opt').addEventListener('click', openImagePickerForOptimizer);
   container.querySelector('#tool-editor').addEventListener('click', handleCreateNote);
   container.querySelector('#tool-backup-zip').addEventListener('click', handleFullBackupZip);
+  container.querySelector('#tool-lock').addEventListener('click', () => Lock.openSecuritySheet(() => render()));
 }
 
 // ---------- TAB 4: MANAGE, TRASH & SETTINGS ----------
@@ -1204,6 +1390,23 @@ function renderManageTab(container) {
           <button type="button" class="icon-btn" data-perm-del-id="${item.id}" style="color:var(--danger);width:30px;height:30px;" aria-label="Delete">${Icons.trash(15)}</button>
         </div>
       `).join('')}
+    </div>
+
+    <div class="ios-section-title">${escapeHtml(L('Bảo mật', 'Security'))}</div>
+    <div class="ios-card">
+      <button type="button" class="setting-row" id="set-lock">
+        <div class="setting-left">
+          <div class="setting-icon" style="background:rgba(88,86,214,0.12);color:#4F46E5;">${Icons.lock(17)}</div>
+          <div>
+            <div class="setting-title">${escapeHtml(L('Khóa ứng dụng', 'App lock'))}</div>
+            <div class="setting-sub">${escapeHtml(L(`Mã 6 số, ${Lock.biometricLabel()}, tự khóa`, `6-digit passcode, ${Lock.biometricLabel()}, auto-lock`))}</div>
+          </div>
+        </div>
+        <div class="setting-right">
+          <span>${escapeHtml(Lock.getStatusLabel())}</span>
+          ${Icons.chevronRight(15)}
+        </div>
+      </button>
     </div>
 
     <div class="ios-section-title">${escapeHtml(t('settingsSection'))}</div>
@@ -1259,7 +1462,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.2
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.3
       </div>
     </div>
   `;
@@ -1300,6 +1503,7 @@ function renderManageTab(container) {
     setLang(getLang() === 'vi' ? 'en' : 'vi');
     render();
   });
+  container.querySelector('#set-lock').addEventListener('click', () => Lock.openSecuritySheet(() => render()));
   container.querySelector('#set-install').addEventListener('click', openInstallGuideSheet);
   container.querySelector('#set-demo').addEventListener('click', handleLoadDemo);
   container.querySelector('#set-reset').addEventListener('click', async () => {
@@ -1313,6 +1517,7 @@ function renderManageTab(container) {
     await Storage.resetAllData();
     Thumbnails.clearMemoryThumbCache();
     state.currentFolderId = null;
+    replaceRoute();
     showToast(t('toastResetDone'), 'success');
     await refreshData();
   });
@@ -1385,13 +1590,34 @@ function renderBottomTabs() {
 
   el.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.selectMode = false;
-      state.selectedIds.clear();
-      state.tab = btn.dataset.tab;
-      render();
-      window.scrollTo({ top: 0, behavior: 'instant' });
+      navigateTo(btn.dataset.tab, state.currentFolderId);
     });
   });
+
+  renderSidebarExtra();
+}
+
+// Desktop sidebar footer (hidden on phones by CSS): storage meter + quick lock
+function renderSidebarExtra() {
+  const el = document.getElementById('sidebar-extra');
+  if (!el) return;
+  const st = state.stats || { totalSize: 0, totalFiles: 0, browserQuota: 0, browserUsage: 0 };
+  const quota = st.browserQuota || 0;
+  const pct = quota > 0 ? Math.min(100, Math.max(1, ((st.browserUsage || st.totalSize) / quota) * 100)) : 0;
+  el.innerHTML = `
+    <div class="sidebar-storage">
+      <div class="sidebar-storage-label">${escapeHtml(t('storageUsed'))}</div>
+      <div class="sidebar-storage-value">${escapeHtml(formatBytes(st.totalSize))} <span>• ${escapeHtml(t('itemsCount', st.totalFiles))}</span></div>
+      ${quota ? `
+        <div class="sidebar-storage-bar"><div style="width:${pct.toFixed(1)}%;"></div></div>
+        <div class="sidebar-storage-quota">${escapeHtml(t('storageQuota', formatBytes(quota)))}</div>
+      ` : ''}
+    </div>
+    ${Lock.isLockEnabled() ? `
+      <button type="button" class="sidebar-lock-btn" id="btn-sidebar-lock">${Icons.lock(16)}<span>${escapeHtml(L('Khóa ngay', 'Lock now'))}</span></button>
+    ` : ''}
+  `;
+  el.querySelector('#btn-sidebar-lock')?.addEventListener('click', () => Lock.lockNow());
 }
 
 // ==========================================================================
@@ -1467,7 +1693,7 @@ function openItemActionSheet(item, { inViewer = false } = {}) {
     primaryGroup.push({
       label: t('actOpen'),
       icon: Icons.folder(18),
-      onClick: () => { state.tab = 'files'; state.currentFolderId = item.id; render(); },
+      onClick: () => navigateTo('files', item.id),
     });
   }
 
@@ -1592,9 +1818,8 @@ async function handleFullBackupZip() {
 async function handleLoadDemo() {
   await Storage.seedDemoWorkspace();
   showToast(t('toastDemoLoaded'), 'success');
-  state.tab = 'files';
-  state.currentFolderId = null;
   await refreshData();
+  navigateTo('files', null);
 }
 
 // Opening files (images, video, audio, PDF, text editor, ZIP inspector) now lives in
@@ -2070,24 +2295,17 @@ function openInstallGuideSheet() {
 // ==========================================================================
 
 function setupInputsAndDrop() {
+  const afterImport = async () => {
+    await refreshData();
+    if (state.tab !== 'files') navigateTo('files', state.currentFolderId);
+  };
+
   const handlePicked = async (e) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-    if (files.length > 3) {
-      showToast(getLang() === 'vi' ? `Đang nhập ${files.length} tệp...` : `Importing ${files.length} files...`, 'default', 2200);
-    }
-    try {
-      const saved = await Storage.importFiles(files, state.currentFolderId);
-      if (saved.length > 0) {
-        showToast(t('toastImported', saved.length), 'success');
-      } else {
-        showToast(getLang() === 'vi' ? 'Không thể đọc tệp từ thư mục này' : 'Could not read files from this folder', 'error');
-      }
-      state.tab = 'files';
-      await refreshData();
-    } catch (err) {
-      showToast(err.message || 'Import error', 'error');
-    }
+    // Copy the FileList first: resetting the input value would empty it
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    await Importer.runImport(files, state.currentFolderId, { onDone: afterImport });
   };
 
   document.getElementById('input-files')?.addEventListener('change', handlePicked);
@@ -2096,41 +2314,78 @@ function setupInputsAndDrop() {
 
   const overlay = document.getElementById('drop-overlay');
   let dragDepth = 0;
+  const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
 
   window.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e) || Lock.isLocked()) return;
     e.preventDefault();
     dragDepth++;
     overlay?.classList.add('visible');
   });
-  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('dragover', (e) => {
+    if (hasFiles(e)) e.preventDefault();
+  });
   window.addEventListener('dragleave', () => {
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) overlay?.classList.remove('visible');
   });
-  window.addEventListener('drop', async (e) => {
+  window.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
     e.preventDefault();
     dragDepth = 0;
     overlay?.classList.remove('visible');
-    if (e.dataTransfer?.files?.length) {
-      const saved = await Storage.importFiles(e.dataTransfer.files, state.currentFolderId);
-      showToast(t('toastImported', saved.length), 'success');
-      state.tab = 'files';
-      await refreshData();
-    }
+    if (Lock.isLocked()) return;
+    // Entries must be captured synchronously while the drop event is active
+    const collecting = Importer.collectFromDataTransfer(e.dataTransfer);
+    const parentId = state.currentFolderId;
+    collecting.then(({ files, emptyDirs, unreadable }) => (
+      Importer.runImport(files, parentId, { emptyDirs, unreadable, onDone: afterImport })
+    )).catch((err) => showToast(err?.message || 'Drop failed', 'error'));
   });
 }
 
-async function registerServiceWorker() {
-  if ('serviceWorker' in navigator) {
-    try {
-      await navigator.serviceWorker.register('./sw.js', { scope: './' });
-    } catch {}
-  }
+function showUpdateBanner(onUpdate) {
+  if (document.getElementById('update-banner')) return;
+  const bar = document.createElement('div');
+  bar.id = 'update-banner';
+  bar.className = 'update-banner';
+  bar.setAttribute('role', 'status');
+  bar.innerHTML = `
+    <span class="update-banner-text">${escapeHtml(L('Đã có phiên bản mới của FilesHelper', 'A new version of FilesHelper is available'))}</span>
+    <button type="button" class="pill-btn solid" id="btn-apply-update">${escapeHtml(L('Cập nhật', 'Update'))}</button>
+    <button type="button" class="icon-btn" id="btn-dismiss-update" aria-label="${escapeHtml(t('close'))}">${Icons.close(14)}</button>
+  `;
+  document.body.appendChild(bar);
+  bar.querySelector('#btn-apply-update').addEventListener('click', () => {
+    bar.querySelector('#btn-apply-update').disabled = true;
+    onUpdate();
+  });
+  bar.querySelector('#btn-dismiss-update').addEventListener('click', () => bar.remove());
+}
+
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  // New versions install in the background and wait; the user decides when to
+  // reload, so an unsaved note or a playing video is never interrupted.
+  const updateSW = registerSW({
+    immediate: true,
+    onNeedRefresh() {
+      showUpdateBanner(() => updateSW(true));
+    },
+    onRegisteredSW(_swUrl, registration) {
+      if (!registration) return;
+      // Home-screen apps can stay open for days: re-check for updates on resume
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') registration.update().catch(() => {});
+      });
+    },
+  });
 }
 
 function setupViewer() {
   Viewer.initViewer({
     getItem: (id) => state.itemsById.get(id) || null,
+    getRouteHash: () => currentRouteHash(),
     // Default "next / previous" list when a file is opened from a deep link
     getSiblingIds: (item) => sortItems(
       state.allItems.filter((i) => !i.trashed && (i.parentId ?? null) === (item.parentId ?? null))
@@ -2155,11 +2410,22 @@ function setupViewer() {
 
 async function boot() {
   document.documentElement.lang = getLang();
+  // Show the lock screen before any file name is rendered
+  Lock.initLock({ onUnlock: () => render() });
   await Storage.initStorage();
   setupInputsAndDrop();
   setupViewer();
   await refreshData();
+  applyInitialRoute();
+  window.addEventListener('popstate', handleRoutePop);
   Viewer.restoreFromLocation();
+  initEdgeSwipe({
+    onBack: goBack,
+    onForward: goForward,
+    canBack: canSwipeBack,
+    canForward: () => Hist.canGoForward(),
+    isBlocked: () => Lock.isLocked() || Importer.isImportRunning(),
+  });
   registerServiceWorker();
 }
 

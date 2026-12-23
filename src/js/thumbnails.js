@@ -5,6 +5,8 @@
 
 import { getFileCategory } from './i18n.js';
 import * as Storage from './storage.js';
+// Vite emits the worker as a hashed asset and gives us its URL
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
 // v2: larger thumbnails (YouTube-style 16:9 cards need ~720px) and ArrayBuffer storage
 const THUMB_VERSION = 2;
@@ -19,9 +21,9 @@ let pdfjsPromise = null;
 async function loadPdfJs() {
   if (!pdfjsPromise) {
     pdfjsPromise = (async () => {
-      const pdfjs = await import('../vendor/pdfjs/pdf.min.mjs');
-      const workerUrl = new URL('../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
-      pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+      // Separate lazy chunk: pdf.js is only downloaded when a PDF is first shown
+      const pdfjs = await import('pdfjs-dist');
+      pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
       return pdfjs;
     })().catch((err) => {
       pdfjsPromise = null;

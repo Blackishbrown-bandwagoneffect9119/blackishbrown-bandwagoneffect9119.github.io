@@ -444,14 +444,45 @@ export async function updateFileContent(id, newBlobOrText) {
   return putItem(item);
 }
 
+// Files the OS adds to folders that users never mean to import
+const SYSTEM_FILE_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini', '.localized', 'icon\r']);
+
+function isTransientStorageError(err) {
+  const name = err?.name || '';
+  return isClosingError(err) || name === 'UnknownError' || name === 'TransactionInactiveError' || name === 'TimeoutError';
+}
+
 /**
- * Import FileList or Array of File objects.
- * Automatically recreates nested folders when webkitRelativePath is present,
- * using an in-memory folder & sibling index for fast, crash-free iOS uploads!
+ * Import files (from <input>, <input webkitdirectory> or a drag & drop walk).
+ *
+ * `inputs` may contain File objects (folder structure read from webkitRelativePath)
+ * or { file, path } records (drag & drop, where the browser gives no relative path).
+ * `emptyDirs` lists relative folder paths that contain no files (only drag & drop
+ * can report these; <input webkitdirectory> never includes empty folders).
+ *
+ * Returns a report instead of silently skipping failures, so the UI can tell the
+ * user exactly what was imported and why the rest was not.
  */
-export async function importFiles(fileList, baseParentId = null) {
-  const files = Array.from(fileList || []);
-  if (files.length === 0) return [];
+export async function importFiles(inputs, baseParentId = null, { emptyDirs = [], onProgress = null, shouldCancel = null } = {}) {
+  const entries = Array.from(inputs || []).map((it) => {
+    if (it instanceof Blob) {
+      const rel = it.webkitRelativePath || '';
+      return { file: it, path: rel || it.name };
+    }
+    return { file: it.file, path: it.path || it.file?.name || 'untitled' };
+  });
+
+  const report = {
+    total: entries.length,
+    imported: [],
+    failed: [],        // { path, file, errorName, message }
+    skipped: [],       // { path, reason }
+    foldersCreated: 0,
+    folderPaths: new Set(),
+    cancelled: false,
+    quotaHit: false,
+  };
+  if (entries.length === 0 && emptyDirs.length === 0) return report;
 
   // Reopen fresh IDB connection right after returning from native iOS file/folder picker
   await openDB(true);
@@ -519,38 +550,85 @@ export async function importFiles(fileList, baseParentId = null) {
         storageKind: 'none',
       };
       await putItem(folder);
+      report.foldersCreated++;
       folderCache.set(cacheKey, folder.id);
       curParent = folder.id;
     }
     return curParent;
   }
 
-  const imported = [];
-  for (const file of files) {
+  async function importOne({ file, path }) {
+    const parts = path.split('/').filter(Boolean);
+    parts.pop(); // filename
+    const targetParent = parts.length > 0
+      ? await ensureFolderPath(parts, baseParentId ?? null)
+      : (baseParentId ?? null);
+    const uniqueFileName = pickUniqueNameInMem(targetParent, file.name);
     try {
-      let targetParent = baseParentId ?? null;
-      if (file.webkitRelativePath && file.webkitRelativePath.includes('/')) {
-        const parts = file.webkitRelativePath.split('/').filter(Boolean);
-        parts.pop(); // remove filename
-        if (parts.length > 0) {
-          targetParent = await ensureFolderPath(parts, baseParentId ?? null);
-        }
-      }
-      const uniqueFileName = pickUniqueNameInMem(targetParent, file.name);
-      const saved = await saveFileBlob({
+      return await saveFileBlob({
         name: uniqueFileName,
         resolvedName: uniqueFileName,
         blob: file,
         parentId: targetParent,
         mimeType: file.type || guessMime(file.name),
       });
-      imported.push(saved);
     } catch (err) {
-      // If a single unreadable entry fails, keep importing the rest of the folder
-      console.warn('Skipped unreadable file during import:', file?.name, err);
+      // Free the reserved name so a retry can reuse it
+      getSiblingSet(targetParent).delete(uniqueFileName.toLowerCase());
+      throw err;
     }
   }
-  return imported;
+
+  // Empty folders (drag & drop only)
+  for (const dirPath of emptyDirs) {
+    try {
+      await ensureFolderPath(dirPath.split('/').filter(Boolean), baseParentId ?? null);
+    } catch {}
+  }
+
+  let done = 0;
+  for (const entry of entries) {
+    if (shouldCancel && shouldCancel()) {
+      report.cancelled = true;
+      break;
+    }
+    const dir = entry.path.includes('/') ? entry.path.slice(0, entry.path.lastIndexOf('/')) : '';
+    if (dir) report.folderPaths.add(dir);
+
+    if (SYSTEM_FILE_NAMES.has(String(entry.file?.name || '').toLowerCase())) {
+      report.skipped.push({ path: entry.path, reason: 'system' });
+    } else if (report.quotaHit) {
+      report.failed.push({ path: entry.path, file: entry.file, errorName: 'QuotaExceededError', message: '' });
+    } else {
+      let attempt = 0;
+      for (;;) {
+        try {
+          report.imported.push(await importOne(entry));
+          break;
+        } catch (err) {
+          const errorName = err?.name || 'Error';
+          if (attempt === 0 && isTransientStorageError(err)) {
+            // iOS drops IndexedDB connections under load or after backgrounding: reconnect once
+            attempt++;
+            resetDB();
+            await new Promise((r) => setTimeout(r, 150));
+            try { await openDB(true); } catch {}
+            continue;
+          }
+          if (errorName === 'QuotaExceededError') report.quotaHit = true;
+          report.failed.push({ path: entry.path, file: entry.file, errorName, message: String(err?.message || '') });
+          console.warn('Import failed:', entry.path, err);
+          break;
+        }
+      }
+    }
+
+    done++;
+    if (onProgress) onProgress({ done, total: entries.length, path: entry.path, failed: report.failed.length });
+    // Yield so the progress UI can repaint during long imports
+    if (done % 10 === 0) await new Promise((r) => setTimeout(r, 0));
+  }
+  return report;
 }
 
 export async function renameItem(id, newName) {
