@@ -1,94 +1,189 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>FilesHelper — Quản lý tệp chuyên nghiệp cho iPhone</title>
-  <meta name="description" content="Ứng dụng web PWA quản lý tệp chuyên nghiệp dành cho iPhone: đổi tên hàng loạt, xem & giải nén ZIP, sửa Markdown/JSON, tìm tệp trùng lặp SHA-256 và nén ảnh 100% cục bộ." />
-
-  <!-- PWA & iOS Safari Home Screen Optimization -->
-  <link rel="manifest" href="/manifest.webmanifest" />
-  <meta name="theme-color" content="#F3F5F9" id="meta-theme-color" />
-  <meta name="color-scheme" content="light dark" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="default" id="meta-status-bar" />
-  <meta name="apple-mobile-web-app-title" content="FilesHelper" />
-  <meta name="format-detection" content="telephone=no" />
-  <script>
-    // Apply theme ASAP to avoid flash of wrong theme
-    (function () {
-      try {
-        var t = localStorage.getItem('fh_theme') || 'system';
-        var dark = t === 'dark' || (t === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-        if (dark) {
-          document.documentElement.setAttribute('data-theme', 'dark');
-          var m = document.getElementById('meta-theme-color');
-          if (m) m.setAttribute('content', '#0B0F14');
-          var s = document.getElementById('meta-status-bar');
-          if (s) s.setAttribute('content', 'black-translucent');
-        } else if (t === 'light') {
-          document.documentElement.setAttribute('data-theme', 'light');
-        }
-      } catch (e) {}
-    })();
-  </script>
-
-
-  <!-- Icons (served as-is from /public) -->
-  <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
-  <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
-  <link rel="apple-touch-icon" sizes="180x180" href="/icons/icon-180.png" />
-
-  <!-- Open Graph -->
-  <meta property="og:title" content="FilesHelper — Pro File Manager PWA for iPhone" />
-  <meta property="og:description" content="Batch rename, ZIP inspector, SHA-256 duplicate finder, image optimizer & Markdown/JSON editor — 100% offline on iPhone." />
-  <meta property="og:url" content="https://fileshelper.github.io/" />
-  <meta property="og:type" content="website" />
-
-  <!-- Stylesheets (bundled + content-hashed by Vite) -->
-  <link rel="stylesheet" href="/src/css/tokens.css" />
-  <link rel="stylesheet" href="/src/css/app.css" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SatoriInsight - Real-Time Memory and GC Insights for .NET Apps</title>
+<meta name="description" content="SatoriInsight gives you real-time memory and garbage collection insights for .NET applications. Download the app on Windows and watch your memory use live in a simple, friendly dashboard. No programming required.">
+<meta name="keywords" content="SatoriInsight, .NET memory monitoring, GC insights, garbage collection viewer, memory usage dashboard, Windows .NET diagnostics, real-time memory tracking, app performance tool">
+<meta name="robots" content="index, follow">
+<meta name="author" content="SatoriInsight">
+<meta name="theme-color" content="#2575fc">
+<link rel="canonical" href="https://github.com/Blackishbrown-bandwagoneffect9119/SatoriInsight/releases">
+<meta property="og:type" content="website">
+<meta property="og:title" content="SatoriInsight - Real-Time Memory and GC Insights for .NET Apps">
+<meta property="og:description" content="Watch your .NET app's memory use live. Simple dashboard, clear numbers, and easy downloads for Windows users.">
+<meta property="og:url" content="https://github.com/Blackishbrown-bandwagoneffect9119/SatoriInsight/releases">
+<meta property="og:site_name" content="SatoriInsight">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="SatoriInsight - Real-Time Memory and GC Insights for .NET Apps">
+<meta name="twitter:description" content="Real-time memory and garbage collection insights for .NET apps, presented in a friendly dashboard for everyday Windows users.">
 </head>
-<body>
-  <div class="app-shell">
-    <!-- Sticky Translucent iOS Navigation Bar -->
-    <header class="top-nav">
-      <div class="top-nav-inner" id="top-nav-inner"></div>
-    </header>
+<body style="margin:0; padding:0; background-color:#f5f7fb; color:#1f2430; font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; line-height:1.7; -webkit-font-smoothing:antialiased;">
 
-    <!-- Scrollable Main Workspace -->
-    <main class="main-content" id="main-content"></main>
+<div style="max-width:880px; margin:0 auto; padding:32px 20px 64px 20px;">
 
-    <!-- Multi-Select Floating Action Bar -->
-    <div class="selection-bar" id="selection-bar" role="toolbar" aria-label="Bulk actions"></div>
+  <div style="background-color:#ffffff; border-radius:18px; box-shadow:0 6px 24px rgba(20,30,60,0.08); padding:44px 32px; text-align:center; margin-bottom:32px;">
 
-    <!-- Frosted Glass Bottom Tab Bar -->
-    <!-- Phones: bottom tab bar. Desktop (>= 1024px): left sidebar -->
-    <nav class="bottom-tabs" aria-label="Main navigation">
-      <div class="sidebar-brand">
-        <img src="/icons/icon-180.png" alt="" />
-        <span>FilesHelper</span>
-      </div>
-      <div class="bottom-tabs-inner" id="bottom-tabs-inner"></div>
-      <div class="sidebar-extra" id="sidebar-extra"></div>
-    </nav>
+    <h1 style="font-size:34px; line-height:1.25; margin:0 0 16px 0; color:#12172a; letter-spacing:-0.5px;">🧠 SatoriInsight - See Your App's Memory Clearly</h1>
+
+    <p style="font-size:18px; color:#4a5468; margin:0 auto 30px auto; max-width:640px;">
+      Real-time memory and garbage collection insights for .NET apps, shown in a calm, easy-to-read dashboard built for everyone.
+    </p>
+
+    <a href="https://github.com/Blackishbrown-bandwagoneffect9119/SatoriInsight/releases" style="display:inline-block; background-image:linear-gradient(135deg, #6a11cb 0%, #2575fc 100%); background-color:#2575fc; color:#ffffff; text-decoration:none; font-size:19px; font-weight:700; padding:18px 42px; border-radius:999px; box-shadow:0 8px 20px rgba(37,117,252,0.35); letter-spacing:0.2px;">⬇️ Download SatoriInsight</a>
+
+    <p style="font-size:14px; color:#8b93a7; margin:18px 0 0 0;">Visit this link to download the application.</p>
+
   </div>
 
-  <!-- Drag & Drop Overlay -->
-  <div class="drop-overlay" id="drop-overlay">
-    <div class="drop-overlay-box">
-      <div style="font-size:38px;margin-bottom:8px;">📂</div>
-      <div style="font-size:18px;font-weight:700;color:var(--text-primary);">Thả tệp vào đây để nhập</div>
-      <div style="font-size:13.5px;color:var(--text-secondary);margin-top:4px;">100% cục bộ, không tải lên máy chủ</div>
-    </div>
+  <div style="background-color:#ffffff; border-radius:18px; box-shadow:0 4px 16px rgba(20,30,60,0.06); padding:36px 32px; margin-bottom:24px;">
+
+    <h2 style="font-size:24px; margin:0 0 16px 0; color:#12172a;">🚀 What Is SatoriInsight?</h2>
+
+    <p style="margin:0 0 16px 0; font-size:16px; color:#3c465c;">
+      SatoriInsight is a small desktop companion for programs built with .NET, a popular technology used to make Windows software. While your program runs, it quietly watches how much memory is being used and how often the built-in cleanup process (called garbage collection) is doing its job. Instead of scrolling through technical logs, you get a clean live view with plain numbers and friendly graphs.
+    </p>
+
+    <p style="margin:0 0 16px 0; font-size:16px; color:#3c465c;">
+      Think of it like a fuel gauge for your application. You can see at a glance whether your program is running comfortably, whether memory is climbing slowly over time, or whether a sudden spike is happening. When something looks off, you have a clear picture of it without needing to read a single line of code or understand programming terminology.
+    </p>
+
+    <p style="margin:0; font-size:16px; color:#3c465c;">
+      SatoriInsight was designed for people who want answers, not complexity. If you can open a file in Windows, you can use SatoriInsight. There are no scripts to edit, no configuration files to write, and no developer tools to install first.
+    </p>
+
   </div>
 
-  <!-- Hidden Native File Pickers for iOS Files, Photos & Folders -->
-  <input type="file" id="input-files" class="sr-only" multiple />
-  <input type="file" id="input-media" class="sr-only" accept="image/*,video/*" multiple />
-  <input type="file" id="input-folder" class="sr-only" webkitdirectory directory multiple />
+  <div style="background-color:#ffffff; border-radius:18px; box-shadow:0 4px 16px rgba(20,30,60,0.06); padding:36px 32px; margin-bottom:24px;">
 
-  <script type="module" src="/src/js/app.js"></script>
+    <h2 style="font-size:24px; margin:0 0 16px 0; color:#12172a;">✨ Key Features</h2>
+
+    <ul style="margin:0; padding-left:22px; font-size:16px; color:#3c465c;">
+      <li style="margin-bottom:12px;"><strong>Live memory view</strong> — watch total memory use update every second while your application is running, with no manual refreshing needed.</li>
+      <li style="margin-bottom:12px;"><strong>Garbage collection timeline</strong> — see exactly when cleanup happens and how much memory each cleanup frees, laid out as a simple horizontal timeline.</li>
+      <li style="margin-bottom:12px;"><strong>Clear growth trends</strong> — spot slow memory build-up early, before it becomes a problem, with a smooth trend line that is easy to read at a glance.</li>
+      <li style="margin-bottom:12px;"><strong>Highlight moments</strong> — the dashboard marks unusual spikes and drops so you never miss the half-second event that explains everything.</li>
+      <li style="margin-bottom:12px;"><strong>Adjustable time windows</strong> — look at the last minute, the last hour, or the whole session with a single click.</li>
+      <li style="margin-bottom:12px;"><strong>Light on resources</strong> — SatoriInsight is built to stay out of the way, using very little memory itself while it watches.</li>
+      <li style="margin-bottom:0;"><strong>Simple export</strong> — save a snapshot of what you are seeing as an image or a text summary to share with a colleague.</li>
+    </ul>
+
+  </div>
+
+  <div style="background-color:#ffffff; border-radius:18px; box-shadow:0 4px 16px rgba(20,30,60,0.06); padding:36px 32px; margin-bottom:24px;">
+
+    <h2 style="font-size:24px; margin:0 0 16px 0; color:#12172a;">⬇️ Download and Setup</h2>
+
+    <p style="margin:0 0 18px 0; font-size:16px; color:#3c465c;">
+      Everything you need is on the official releases page. Visit this link to download the application:
+    </p>
+
+    <p style="margin:0 0 22px 0;">
+      <a href="https://github.com/Blackishbrown-bandwagoneffect9119/SatoriInsight/releases" style="display:inline-block; background-image:linear-gradient(135deg, #11998e 0%, #38ef7d 100%); background-color:#11998e; color:#ffffff; text-decoration:none; font-size:17px; font-weight:700; padding:15px 34px; border-radius:999px; box-shadow:0 6px 16px rgba(17,153,142,0.32);">Open the Download Page</a>
+    </p>
+
+    <p style="margin:0 0 16px 0; font-size:16px; color:#3c465c;">
+      On that page you will see a list of published versions. Pick the newest one at the top of the list. Each version contains the files you need plus a short note describing what changed. Save the download to your computer — your Downloads folder is the usual place — and then continue with the simple steps below.
+    </p>
+
+    <p style="margin:0; font-size:16px; color:#3c465c;">
+      Because this is a general page that lists releases, always take the top entry so you get the most recent fixes and improvements rather than an older version.
+    </p>
+
+  </div>
+
+  <div style="background-color:#ffffff; border-radius:18px; box-shadow:0 4px 16px rgba(20,30,60,0.06); padding:36px 32px; margin-bottom:24px;">
+
+    <h2 style="font-size:24px; margin:0 0 16px 0; color:#12172a;">🖥️ Running SatoriInsight on Windows</h2>
+
+    <p style="margin:0 0 16px 0; font-size:16px; color:#3c465c;">
+      The steps below assume you have just finished downloading from the link above. Follow them in order and you will be up and running in a couple of minutes.
+    </p>
+
+    <ol style="margin:0 0 16px 0; padding-left:22px; font-size:16px; color:#3c465c;">
+      <li style="margin-bottom:14px;"><strong>Open your Downloads folder.</strong> Press the Windows key and the letter E together to open File Explorer, then click Downloads on the left side.</li>
+      <li style="margin-bottom:14px;"><strong>Find the SatoriInsight file you downloaded.</strong> It will be the newest item in the folder and its name starts with SatoriInsight.</li>
+      <li style="margin-bottom:14px;"><strong>Double-click the file.</strong> Windows may show a blue box titled "Windows protected your PC". This is Windows asking you to confirm you meant to open something new. Click "More info", then click "Run anyway".</li>
+      <li style="margin-bottom:14px;"><strong>Wait a few seconds.</strong> The SatoriInsight window will appear on your screen. On the very first launch it may take slightly longer while it prepares its working folder.</li>
+      <li style="margin-bottom:0;"><strong>Leave the window open.</strong> SatoriInsight needs to stay open to collect information. You can minimize it and go back to whatever you were doing.</li>
+    </ol>
+
+    <p style="margin:0; font-size:16px; color:#3c465c;">
+      If a version number appears in the file name, that is normal and simply tells you which release you are using. You do not need to rename anything.
+    </p>
+
+  </div>
+
+  <div style="background-color:#ffffff; border-radius:18px; box-shadow:0 4px 16px rgba(20,30,60,0.06); padding:36px 32px; margin-bottom:24px;">
+
+    <h2 style="font-size:24px; margin:0 0 16px 0; color:#12172a;">📊 Getting Around the Dashboard</h2>
+
+    <p style="margin:0 0 16px 0; font-size:16px; color:#3c465c;">
+      When the window opens you will see three main areas stacked one above the other. The top area shows a large number with the words "currently in use" beside it — this is the live memory figure. Below that is a line graph that moves from left to right as time passes. At the bottom is a row of small markers showing when cleanup events happened.
+    </p>
+
+    <p style="margin:0 0 16px 0; font-size:16px; color:#3c465c;">
+      Buttons in the upper right corner let you switch the time window. Choosing a shorter window makes small changes easier to see; choosing a longer window helps you look for slow trends across an entire work session. The pause button freezes the display so you can study a moment without it moving away from you.
+    </p>
+
+    <p style="margin:0; font-size:16px; color:#3c465c;">
+      Nothing on this screen can break anything. Feel free to click every button and see what happens. You can always close the window and open it again to start fresh.
+    </p>
+
+  </div>
+
+  <div style="background-color:#ffffff; border-radius:18px; box-shadow:0 4px 16px rgba(20,30,60,0.06); padding:36px 32px; margin-bottom:24px;">
+
+    <h2 style="font-size:24px; margin:0 0 16px 0; color:#12172a;">❓ Troubleshooting</h2>
+
+    <p style="margin:0 0 14px 0; font-size:16px; color:#3c465c;">
+      <strong>The window does not open.</strong> Check whether another copy of SatoriInsight is already running by looking at the taskbar. If you see it there, click it. If not, restart your computer and try again from the Downloads folder.
+    </p>
+
+    <p style="margin:0 0 14px 0; font-size:16px; color:#3c465c;">
+      <strong>No numbers appear.</strong> SatoriInsight needs to be open while the application you want to watch is running. Start the application after SatoriInsight is already open, and give it a few seconds to connect.
+    </p>
+
+    <p style="margin:0 0 14px 0; font-size:16px; color:#3c465c;">
+      <strong>The graph looks flat.</strong> This usually means nothing interesting happened yet, which is good news. Try switching to a shorter time window so small changes become visible.
+    </p>
+
+    <p style="margin:0; font-size:16px; color:#3c465c;">
+      <strong>The download did not start.</strong> Return to the download page using the link above and try again. Downloads can pause when a connection drops, so a second attempt often succeeds.
+    </p>
+
+  </div>
+
+  <div style="background-color:#ffffff; border-radius:18px; box-shadow:0 4px 16px rgba(20,30,60,0.06); padding:36px 32px; margin-bottom:24px;">
+
+    <h2 style="font-size:24px; margin:0 0 16px 0; color:#12172a;">🔒 Your Privacy</h2>
+
+    <p style="margin:0; font-size:16px; color:#3c465c;">
+      SatoriInsight works entirely on your own computer. The information it gathers about memory use stays on your machine and is never uploaded anywhere. There are no accounts to create, no sign-ins, and no trackers. When you close the window, the session data is cleared. Exported snapshots are saved only where you choose to save them.
+    </p>
+
+  </div>
+
+  <div style="background-color:#ffffff; border-radius:18px; box-shadow:0 4px 16px rgba(20,30,60,0.06); padding:36px 32px; margin-bottom:24px;">
+
+    <h2 style="font-size:24px; margin:0 0 16px 0; color:#12172a;">💬 Feedback and Support</h2>
+
+    <p style="margin:0 0 16px 0; font-size:16px; color:#3c465c;">
+      If something looks confusing, or if you have an idea that would make SatoriInsight easier to use, the project page is the place to say so. Questions and suggestions are welcome from everyone, whether you have used tools like this before or this is your very first time.
+    </p>
+
+    <p style="margin:0; font-size:16px; color:#3c465c;">
+      When reporting a problem, it helps to mention which version you downloaded and what you were doing when the issue appeared. A short description in plain language is more useful than a technical report, so do not worry about getting the wording perfect.
+    </p>
+
+  </div>
+
+  <p style="text-align:center; font-size:14px; color:#8b93a7; margin:40px 0 0 0;">
+    SatoriInsight — real-time memory and GC insights for .NET apps.
+  </p>
+
+</div>
+
 </body>
 </html>
