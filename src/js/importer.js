@@ -203,7 +203,11 @@ function openReportSheet(report, { browserTotal, unreadable, parentId, onRetryDo
           </div>
           <p class="report-desc">${escapeHtml(desc)}</p>
           <ul class="report-paths">
-            ${list.slice(0, 30).map((f) => `<li title="${escapeHtml(f.errorName)}">${escapeHtml(f.path)}</li>`).join('')}
+            ${list.slice(0, 30).map((f) => {
+              const sizeStr = f.file && Number.isFinite(f.file.size) ? ` (${formatBytes(f.file.size)})` : '';
+              const errTag = f.errorName ? ` — ${f.errorName}` : '';
+              return `<li title="${escapeHtml(`${f.errorName || ''} ${f.message || ''}`)}">${escapeHtml(f.path)}<span style="opacity:.65;font-size:11px;">${escapeHtml(sizeStr + errTag)}</span></li>`;
+            }).join('')}
             ${list.length > 30 ? `<li class="more">${escapeHtml(L(`… và ${list.length - 30} tệp khác`, `… and ${list.length - 30} more`))}</li>` : ''}
           </ul>
         </div>

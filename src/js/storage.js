@@ -175,23 +175,55 @@ async function removeItemMeta(id) {
   await runTx(STORE_ITEMS, 'readwrite', (store) => store.delete(id));
 }
 
-async function writeBlob(id, blob) {
-  // Try OPFS first when createWritable() is supported on the main thread,
-  // otherwise cleanly use IndexedDB blobs store (100% reliable across all iOS Safari versions)
+const LARGE_FILE_THRESHOLD = 32 * 1024 * 1024; // 32 MB
+
+function readBlobAsArrayBuffer(blob) {
+  if (typeof blob.arrayBuffer === 'function') {
+    return blob.arrayBuffer().catch((err) => {
+      // Fallback to FileReader on iOS Safari when File.arrayBuffer() flakes
+      if (typeof FileReader === 'undefined') throw err;
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error || err);
+        reader.readAsArrayBuffer(blob);
+      });
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+async function writeBlobToOpfs(id, blob) {
   const opfs = await getOpfsDir();
-  if (opfs) {
-    try {
-      const fh = await opfs.getFileHandle(id, { create: true });
-      if (typeof fh.createWritable === 'function') {
-        const writable = await fh.createWritable();
+  if (!opfs) return false;
+  try {
+    const fh = await opfs.getFileHandle(id, { create: true });
+    if (typeof fh.createWritable === 'function') {
+      const writable = await fh.createWritable();
+      // Stream large files directly to OPFS to keep iPhone Safari RAM usage tiny!
+      if (blob.size >= LARGE_FILE_THRESHOLD && typeof blob.stream === 'function') {
+        await blob.stream().pipeTo(writable);
+      } else {
         await writable.write(blob);
         await writable.close();
-        return 'opfs';
       }
-      await opfs.removeEntry(id).catch(() => {});
-    } catch {
-      try { await opfs.removeEntry(id); } catch {}
+      return true;
     }
+    await opfs.removeEntry(id).catch(() => {});
+  } catch {
+    try { await opfs.removeEntry(id); } catch {}
+  }
+  return false;
+}
+
+async function writeBlob(id, blob) {
+  if (await writeBlobToOpfs(id, blob)) {
+    return 'opfs';
   }
   await runTx(STORE_BLOBS, 'readwrite', (store) => store.put({ id, blob }));
   return 'idb';
@@ -388,19 +420,73 @@ export async function createFolder(name, parentId = null) {
   return putItem(folder);
 }
 
+/**
+ * Compute a low-RAM fingerprint for very large files (e.g. 200MB+ iPhone videos)
+ * by hashing [size + first 2MB + middle 2MB + last 2MB] instead of loading the
+ * entire video into contiguous RAM.
+ */
+async function computeLargeFileHash(blob) {
+  const sampleSize = 2 * 1024 * 1024; // 2 MB per slice
+  const size = blob.size;
+  const midStart = Math.max(0, Math.floor((size - sampleSize) / 2));
+  const tailStart = Math.max(0, size - sampleSize);
+
+  const [head, mid, tail] = await Promise.all([
+    readBlobAsArrayBuffer(blob.slice(0, Math.min(sampleSize, size))),
+    readBlobAsArrayBuffer(blob.slice(midStart, Math.min(midStart + sampleSize, size))),
+    readBlobAsArrayBuffer(blob.slice(tailStart, size)),
+  ]);
+
+  const sizeBytes = new TextEncoder().encode(`size:${size}:`);
+  const combined = new Uint8Array(sizeBytes.byteLength + head.byteLength + mid.byteLength + tail.byteLength);
+  let offset = 0;
+  combined.set(sizeBytes, offset); offset += sizeBytes.byteLength;
+  combined.set(new Uint8Array(head), offset); offset += head.byteLength;
+  combined.set(new Uint8Array(mid), offset); offset += mid.byteLength;
+  combined.set(new Uint8Array(tail), offset);
+
+  return 'fast-' + await computeSha256(combined);
+}
+
 export async function saveFileBlob({ name, blob, parentId = null, mimeType = '', resolvedName = null }) {
   const safeName = resolvedName || await resolveUniqueName(parentId, String(name || 'untitled').trim() || 'untitled');
   const id = uid();
   const type = mimeType || blob.type || guessMime(safeName);
 
-  // Materialize File/Blob into a clean in-memory ArrayBuffer once.
-  // Prevents iOS Safari IDB crashes caused by storing live security-scoped File handles
-  // from <input webkitdirectory>, and avoids reading file bytes twice!
-  const buf = await blob.arrayBuffer();
-  const cleanBlob = new Blob([buf], { type });
+  let storageKind;
+  let sha256;
+  let finalSize = blob.size;
 
-  const sha256 = await computeSha256(buf);
-  const storageKind = await writeBlob(id, cleanBlob);
+  if (blob.size >= LARGE_FILE_THRESHOLD) {
+    // Large file path (e.g. ScreenRecording MP4s): avoid allocating 2x-3x RAM!
+    // 1. Stream directly into OPFS if supported, or store clean Blob chunks in IDB
+    if (await writeBlobToOpfs(id, blob)) {
+      storageKind = 'opfs';
+      sha256 = await computeLargeFileHash(blob);
+    } else {
+      // Fallback to IndexedDB: slice into 8MB chunks materialized sequentially so
+      // peak RAM stays low and we never store a live iOS security-scoped File handle
+      const CHUNK = 8 * 1024 * 1024;
+      const parts = [];
+      for (let off = 0; off < blob.size; off += CHUNK) {
+        const partBuf = await readBlobAsArrayBuffer(blob.slice(off, Math.min(off + CHUNK, blob.size)));
+        parts.push(partBuf);
+      }
+      const cleanBlob = new Blob(parts, { type });
+      finalSize = cleanBlob.size;
+      sha256 = await computeLargeFileHash(cleanBlob);
+      await runTx(STORE_BLOBS, 'readwrite', (store) => store.put({ id, blob: cleanBlob }));
+      storageKind = 'idb';
+    }
+  } else {
+    // Standard files (< 32 MB): materialize into a clean in-memory ArrayBuffer once
+    const buf = await readBlobAsArrayBuffer(blob);
+    const cleanBlob = new Blob([buf], { type });
+    finalSize = cleanBlob.size;
+    sha256 = await computeSha256(buf);
+    storageKind = await writeBlob(id, cleanBlob);
+  }
+
   const now = Date.now();
   const item = {
     id,
@@ -408,7 +494,7 @@ export async function saveFileBlob({ name, blob, parentId = null, mimeType = '',
     parentId: parentId ?? null,
     type: 'file',
     mimeType: type,
-    size: cleanBlob.size,
+    size: finalSize,
     createdAt: now,
     updatedAt: now,
     starred: false,

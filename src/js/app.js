@@ -2301,11 +2301,18 @@ function setupInputsAndDrop() {
   };
 
   const handlePicked = async (e) => {
-    // Copy the FileList first: resetting the input value would empty it
-    const files = Array.from(e.target.files || []);
-    e.target.value = '';
+    const input = e.target;
+    const files = Array.from(input.files || []);
     if (files.length === 0) return;
-    await Importer.runImport(files, state.currentFolderId, { onDone: afterImport });
+    // IMPORTANT (iOS Safari / WebKit): Do NOT clear `input.value = ''` before
+    // reading the File objects! On iOS, clearing the <input webkitdirectory>
+    // immediately revokes WebKit's temporary security-scoped folder access and
+    // triggers `NotReadableError` on every file (even small JPG/PNG files).
+    try {
+      await Importer.runImport(files, state.currentFolderId, { onDone: afterImport });
+    } finally {
+      try { input.value = ''; } catch {}
+    }
   };
 
   document.getElementById('input-files')?.addEventListener('change', handlePicked);
