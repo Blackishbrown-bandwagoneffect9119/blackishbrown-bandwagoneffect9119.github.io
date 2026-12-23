@@ -1,5 +1,6 @@
 // ==========================================================================
 // FilesHelper — Main iPhone-Optimized PWA Application Controller
+// Edge-to-Edge High-Density Layout + Image / Video / PDF Thumbnails
 // Domain: fileshelper.github.io
 // ==========================================================================
 
@@ -9,20 +10,29 @@ import {
 } from './i18n.js';
 import { Icons, categoryIcon } from './icons.js';
 import * as Storage from './storage.js';
+import * as Thumbnails from './thumbnails.js';
 import { createZipBlob, parseZip, extractZipEntry } from './zip.js';
 import { computeBatchRename, optimizeImageBlob, renderMarkdownSafe, shareOrDownloadFiles } from './tools.js';
 import { showToast, openSheet, openActionSheet, openPromptSheet, openConfirmSheet } from './ui.js';
 
-// Application State
+const VALID_VIEWS = ['grid3', 'grid2', 'list'];
+
 const state = {
   tab: 'files',            // 'files' | 'recent' | 'tools' | 'manage'
   currentFolderId: null,   // null = root vault
+  searchOpen: false,
   searchQuery: '',
+  tagsOpen: false,
   tagFilter: null,         // null or color tag id
   recentSegment: 'recent', // 'recent' | 'starred' | 'categories'
   categoryFilter: null,
-  viewMode: localStorage.getItem('fh_view') === 'grid' ? 'grid' : 'list',
-  sortBy: localStorage.getItem('fh_sort') || 'date', // 'name' | 'date' | 'size' | 'type'
+  viewMode: (() => {
+    const saved = localStorage.getItem('fh_view');
+    if (VALID_VIEWS.includes(saved)) return saved;
+    if (saved === 'grid') return 'grid3';
+    return 'grid3'; // Default to high-density 3-column visual thumbnail grid!
+  })(),
+  sortBy: localStorage.getItem('fh_sort') || 'date',
   selectMode: false,
   selectedIds: new Set(),
   allItems: [],
@@ -30,35 +40,83 @@ const state = {
   installDismissed: localStorage.getItem('fh_install_dismissed') === '1',
 };
 
-// Lightweight ObjectURL cache for image thumbnails
-const thumbCache = new Map();
-
-function getThumbUrl(item) {
-  return thumbCache.get(item.id) || null;
-}
-
-async function ensureThumbnails(items) {
-  const images = items.filter((it) => it.type === 'file' && getFileCategory(it) === 'image' && !thumbCache.has(it.id));
-  if (images.length === 0) return;
-  for (const img of images.slice(0, 30)) {
-    try {
-      const blob = await Storage.getBlob(img);
-      if (blob) {
-        const url = URL.createObjectURL(blob);
-        thumbCache.set(img.id, url);
-        document.querySelectorAll(`[data-thumb-id="${img.id}"]`).forEach((slot) => {
-          slot.innerHTML = `<img src="${url}" alt="" loading="lazy" />`;
-        });
-      }
-    } catch {}
-  }
-}
-
 function isIosSafariNotStandalone() {
   const ua = navigator.userAgent || '';
   const isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
   return isIOS && !isStandalone;
+}
+
+// ==========================================================================
+// Thumbnail Hydration (Images, Videos, PDFs)
+// ==========================================================================
+
+function renderThumbInner(item, cat, thumb, isGrid) {
+  if (!thumb || !thumb.url) {
+    return categoryIcon(cat, isGrid ? (state.viewMode === 'grid2' ? 38 : 30) : 21);
+  }
+
+  if (cat === 'video') {
+    const dur = Thumbnails.formatDuration(thumb.duration);
+    if (isGrid) {
+      return `
+        <img src="${thumb.url}" alt="" loading="lazy" />
+        <div class="thumb-center-play">${Icons.playFill(13)}</div>
+        ${dur ? `<span class="thumb-badge">${Icons.playFill(8)} ${escapeHtml(dur)}</span>` : `<span class="thumb-badge">VIDEO</span>`}
+      `;
+    }
+    return `
+      <img src="${thumb.url}" alt="" loading="lazy" />
+      <div class="thumb-mini-play"><span class="thumb-mini-play-circle">${Icons.playFill(9)}</span></div>
+    `;
+  }
+
+  if (cat === 'pdf') {
+    const pages = thumb.pageCount > 0 ? `${thumb.pageCount}p` : '';
+    if (isGrid) {
+      return `
+        <img src="${thumb.url}" alt="" loading="lazy" />
+        <span class="thumb-badge pdf">PDF${pages ? ` · ${pages}` : ''}</span>
+      `;
+    }
+    return `
+      <img src="${thumb.url}" alt="" loading="lazy" />
+      <span class="thumb-mini-pdf-tag">PDF</span>
+    `;
+  }
+
+  // Image
+  return `<img src="${thumb.url}" alt="" loading="lazy" />`;
+}
+
+function hydrateThumbnails(items) {
+  const candidates = items.filter((it) => Thumbnails.isThumbnailSupported(it));
+  if (candidates.length === 0) return;
+
+  for (const item of candidates) {
+    const cached = Thumbnails.getCachedThumbSync(item);
+    if (cached) continue;
+
+    Thumbnails.ensureThumbnail(item).then((thumb) => {
+      if (!thumb || !thumb.url) return;
+      const cat = getFileCategory(item);
+      document.querySelectorAll(`[data-thumb-id="${item.id}"]`).forEach((slot) => {
+        const isGrid = slot.dataset.thumbKind === 'grid';
+        slot.innerHTML = renderThumbInner(item, cat, thumb, isGrid);
+      });
+      // Also update subtle metadata subtitle in list view (duration / page count)
+      if (cat === 'video' && thumb.duration > 0) {
+        const dur = Thumbnails.formatDuration(thumb.duration);
+        document.querySelectorAll(`[data-meta-extra="${item.id}"]`).forEach((el) => {
+          el.textContent = `• ${dur}`;
+        });
+      } else if (cat === 'pdf' && thumb.pageCount > 0) {
+        document.querySelectorAll(`[data-meta-extra="${item.id}"]`).forEach((el) => {
+          el.textContent = `• ${thumb.pageCount}p`;
+        });
+      }
+    });
+  }
 }
 
 // ==========================================================================
@@ -78,7 +136,6 @@ async function refreshData() {
 function sortItems(list) {
   const copy = [...list];
   copy.sort((a, b) => {
-    // Folders always first in Files tab
     if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
     switch (state.sortBy) {
       case 'name':
@@ -120,6 +177,19 @@ function countFolderChildren(folderId) {
   return state.allItems.filter((i) => !i.trashed && i.parentId === folderId).length;
 }
 
+function viewModeIcon(mode) {
+  if (mode === 'grid3') return Icons.grid3(17);
+  if (mode === 'grid2') return Icons.grid(17);
+  return Icons.list(17);
+}
+
+function cycleViewMode() {
+  const idx = VALID_VIEWS.indexOf(state.viewMode);
+  state.viewMode = VALID_VIEWS[(idx + 1) % VALID_VIEWS.length];
+  try { localStorage.setItem('fh_view', state.viewMode); } catch {}
+  render();
+}
+
 // ==========================================================================
 // Rendering Engine
 // ==========================================================================
@@ -149,11 +219,8 @@ function renderTopNav() {
     `;
     el.querySelector('#btn-cancel-select').addEventListener('click', exitSelectMode);
     el.querySelector('#btn-toggle-select-all').addEventListener('click', () => {
-      if (allSelected) {
-        state.selectedIds.clear();
-      } else {
-        visible.forEach((i) => state.selectedIds.add(i.id));
-      }
+      if (allSelected) state.selectedIds.clear();
+      else visible.forEach((i) => state.selectedIds.add(i.id));
       render();
     });
     return;
@@ -170,25 +237,36 @@ function renderTopNav() {
     const curFolder = state.allItems.find((i) => i.id === state.currentFolderId);
     leftHtml = `
       <button type="button" class="nav-back-btn" id="btn-nav-back">
-        ${Icons.chevronLeft(22)}
-        <span>${escapeHtml(t('back'))}</span>
+        ${Icons.chevronLeft(20)}
+        <span style="max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(curFolder?.name || t('rootName'))}</span>
       </button>
-      <span class="nav-title" style="font-size:16.5px;">${escapeHtml(curFolder?.name || t('rootName'))}</span>
     `;
   }
 
   const rightHtml = state.tab === 'files' ? `
-    <button type="button" class="icon-btn" id="btn-quick-select" title="${escapeHtml(t('select'))}" aria-label="${escapeHtml(t('select'))}">
-      ${Icons.check(18)}
+    <button type="button" class="icon-btn ${state.searchOpen || state.searchQuery ? 'active' : ''}" id="btn-toggle-search" aria-label="Search">
+      ${Icons.search(18)}
     </button>
-    <button type="button" class="icon-btn primary" id="btn-top-add" title="${escapeHtml(t('qaImport'))}" aria-label="${escapeHtml(t('qaImport'))}">
-      ${Icons.plus(20)}
+    <button type="button" class="icon-btn" id="btn-top-sort" aria-label="Sort">
+      ${Icons.sort(18)}
     </button>
+    <button type="button" class="icon-btn" id="btn-top-view" aria-label="View mode">
+      ${viewModeIcon(state.viewMode)}
+    </button>
+    <button type="button" class="icon-btn" id="btn-quick-select" aria-label="${escapeHtml(t('select'))}">
+      ${Icons.check(17)}
+    </button>
+    <button type="button" class="icon-btn primary" id="btn-top-add" aria-label="${escapeHtml(t('qaImport'))}">
+      ${Icons.plus(19)}
+    </button>
+  ` : (state.tab === 'recent' ? `
+    <button type="button" class="icon-btn" id="btn-top-view" aria-label="View mode">
+      ${viewModeIcon(state.viewMode)}
+    </button>
+    <button type="button" class="pill-btn subtle" id="btn-lang-quick">${getLang().toUpperCase()}</button>
   ` : `
-    <button type="button" class="pill-btn subtle" id="btn-lang-quick">
-      ${getLang().toUpperCase()}
-    </button>
-  `;
+    <button type="button" class="pill-btn subtle" id="btn-lang-quick">${getLang().toUpperCase()}</button>
+  `);
 
   el.innerHTML = `
     <div class="nav-left">${leftHtml}</div>
@@ -200,6 +278,18 @@ function renderTopNav() {
     state.currentFolderId = cur?.parentId ?? null;
     render();
   });
+  el.querySelector('#btn-toggle-search')?.addEventListener('click', () => {
+    state.searchOpen = !state.searchOpen;
+    if (!state.searchOpen && state.searchQuery) {
+      state.searchQuery = '';
+    }
+    render();
+    if (state.searchOpen) {
+      setTimeout(() => document.getElementById('fh-search-input')?.focus(), 40);
+    }
+  });
+  el.querySelector('#btn-top-sort')?.addEventListener('click', openSortSheet);
+  el.querySelector('#btn-top-view')?.addEventListener('click', cycleViewMode);
   el.querySelector('#btn-quick-select')?.addEventListener('click', () => {
     state.selectMode = true;
     state.selectedIds.clear();
@@ -225,12 +315,13 @@ function renderMain() {
   }
 }
 
-// ---------- TAB 1: FILES ----------
+// ---------- TAB 1: FILES (Maximized Screen Space!) ----------
 function renderFilesTab(container) {
   const items = getVisibleFilesForBrowse();
   const showInstall = isIosSafariNotStandalone() && !state.installDismissed;
+  const showSearch = state.searchOpen || Boolean(state.searchQuery);
+  const showTags = state.tagsOpen || Boolean(state.tagFilter);
 
-  // Breadcrumb calculation
   const trail = [];
   if (state.currentFolderId && !state.searchQuery && !state.tagFilter) {
     const map = new Map(state.allItems.map((i) => [i.id, i]));
@@ -244,12 +335,7 @@ function renderFilesTab(container) {
     }
   }
 
-  const sortLabels = {
-    name: t('sortName'),
-    date: t('sortDate'),
-    size: t('sortSize'),
-    type: t('sortType'),
-  };
+  const activeTagObj = state.tagFilter ? COLOR_TAGS.find((c) => c.id === state.tagFilter) : null;
 
   container.innerHTML = `
     ${showInstall ? `
@@ -259,85 +345,69 @@ function renderFilesTab(container) {
           <div class="install-banner-title">${escapeHtml(t('installBannerTitle'))}</div>
           <div class="install-banner-desc">${escapeHtml(t('installBannerDesc'))}</div>
         </div>
-        <button type="button" class="pill-btn solid" id="btn-banner-guide">${escapeHtml(t('installGuideBtn'))}</button>
-        <button type="button" class="icon-btn" id="btn-banner-close" aria-label="Close" style="width:30px;height:30px;min-width:30px;color:var(--text-tertiary);">
-          ${Icons.close(15)}
+        <button type="button" class="pill-btn solid" id="btn-banner-guide" style="height:26px;font-size:12px;">${escapeHtml(t('installGuideBtn'))}</button>
+        <button type="button" class="icon-btn" id="btn-banner-close" aria-label="Close" style="width:26px;height:26px;min-width:26px;">
+          ${Icons.close(14)}
         </button>
       </div>
     ` : ''}
 
-    <div class="search-row">
-      <div class="search-box">
-        ${Icons.search(17)}
-        <input id="fh-search-input" class="search-input" type="search" value="${escapeHtml(state.searchQuery)}" placeholder="${escapeHtml(t('searchPlaceholder'))}" autocomplete="off" />
-        <button type="button" class="search-clear" id="btn-clear-search" aria-label="Clear" style="${state.searchQuery ? '' : 'display:none;'}">&times;</button>
+    ${showSearch ? `
+      <div class="search-drawer">
+        <div class="search-box">
+          ${Icons.search(16)}
+          <input id="fh-search-input" class="search-input" type="search" value="${escapeHtml(state.searchQuery)}" placeholder="${escapeHtml(t('searchPlaceholder'))}" autocomplete="off" />
+          <button type="button" class="search-clear" id="btn-clear-search" aria-label="Clear" style="${state.searchQuery ? '' : 'display:none;'}">&times;</button>
+        </div>
+      </div>
+    ` : ''}
+
+    <div class="context-strip">
+      <div class="context-left">
+        ${trail.length > 0 ? `
+          <button type="button" class="crumb-btn" data-crumb-id="">${escapeHtml(t('rootName'))}</button>
+          ${trail.map((node, idx) => `
+            <span class="crumb-sep">${Icons.chevronRight(12)}</span>
+            <button type="button" class="crumb-btn ${idx === trail.length - 1 ? 'active' : ''}" data-crumb-id="${node.id}">
+              ${escapeHtml(node.name)}
+            </button>
+          `).join('')}
+        ` : `
+          <span class="count-pill" id="files-count-label">${escapeHtml(t('itemsCount', items.length))}</span>
+        `}
+      </div>
+      <div class="context-right">
+        <button type="button" class="micro-btn ${showTags ? 'active' : ''}" id="btn-toggle-tags">
+          ${activeTagObj ? `<span class="chip-dot" style="background:${activeTagObj.color};"></span>` : Icons.tag(13)}
+          <span>${escapeHtml(activeTagObj ? (getLang() === 'vi' ? activeTagObj.vi : activeTagObj.en) : (getLang() === 'vi' ? 'Thẻ' : 'Tags'))}</span>
+        </button>
+        <button type="button" class="micro-btn accent" id="btn-strip-import">
+          ${Icons.upload(13)}
+          <span>${escapeHtml(t('qaImport'))}</span>
+        </button>
       </div>
     </div>
 
-    ${(!state.searchQuery && !state.tagFilter && !state.currentFolderId) ? `
-      <div class="quick-actions-grid">
-        <button type="button" class="quick-action-card" id="qa-import">
-          <div class="quick-action-icon" style="background:rgba(0,122,255,0.12);color:#007AFF;">${Icons.upload(20)}</div>
-          <span class="quick-action-label">${escapeHtml(t('qaImport'))}</span>
+    ${showTags ? `
+      <div class="chip-strip">
+        <button type="button" class="chip ${state.tagFilter === null ? 'active' : ''}" data-tag-filter="">
+          ${escapeHtml(t('all'))}
         </button>
-        <button type="button" class="quick-action-card" id="qa-photos">
-          <div class="quick-action-icon" style="background:rgba(14,165,233,0.13);color:#0284C7;">${Icons.image(20)}</div>
-          <span class="quick-action-label">${escapeHtml(t('qaPhotos'))}</span>
-        </button>
-        <button type="button" class="quick-action-card" id="qa-folder">
-          <div class="quick-action-icon" style="background:rgba(245,158,11,0.13);color:#D97706;">${Icons.folderPlus(20)}</div>
-          <span class="quick-action-label">${escapeHtml(t('qaFolder'))}</span>
-        </button>
-        <button type="button" class="quick-action-card" id="qa-note">
-          <div class="quick-action-icon" style="background:rgba(36,180,126,0.13);color:#059669;">${Icons.notePlus(20)}</div>
-          <span class="quick-action-label">${escapeHtml(t('qaNote'))}</span>
-        </button>
-      </div>
-    ` : ''}
-
-    ${trail.length > 0 ? `
-      <nav class="breadcrumb-bar" aria-label="Folder path">
-        <button type="button" class="crumb-btn" data-crumb-id="">${escapeHtml(t('rootName'))}</button>
-        ${trail.map((node, idx) => `
-          <span class="crumb-sep">${Icons.chevronRight(14)}</span>
-          <button type="button" class="crumb-btn ${idx === trail.length - 1 ? 'active' : ''}" data-crumb-id="${node.id}">
-            ${escapeHtml(node.name)}
+        ${COLOR_TAGS.map((tg) => `
+          <button type="button" class="chip ${state.tagFilter === tg.id ? 'active' : ''}" data-tag-filter="${tg.id}">
+            <span class="chip-dot" style="background:${tg.color};"></span>
+            <span>${escapeHtml(getLang() === 'vi' ? tg.vi : tg.en)}</span>
           </button>
         `).join('')}
-      </nav>
-    ` : ''}
-
-    <div class="chip-strip">
-      <button type="button" class="chip ${state.tagFilter === null ? 'active' : ''}" data-tag-filter="">
-        ${escapeHtml(t('all'))}
-      </button>
-      ${COLOR_TAGS.map((tg) => `
-        <button type="button" class="chip ${state.tagFilter === tg.id ? 'active' : ''}" data-tag-filter="${tg.id}">
-          <span class="chip-dot" style="background:${tg.color};"></span>
-          <span>${escapeHtml(getLang() === 'vi' ? tg.vi : tg.en)}</span>
-        </button>
-      `).join('')}
-    </div>
-
-    <div class="list-toolbar">
-      <span class="list-meta">${escapeHtml(t('itemsCount', items.length))}</span>
-      <div class="toolbar-controls">
-        <button type="button" class="mini-btn" id="btn-sort-menu">
-          ${Icons.sort(15)}
-          <span>${escapeHtml(sortLabels[state.sortBy])}</span>
-        </button>
-        <button type="button" class="mini-btn ${state.viewMode === 'list' ? 'active' : ''}" id="btn-view-toggle" aria-label="Toggle View">
-          ${state.viewMode === 'list' ? Icons.grid(16) : Icons.list(16)}
-        </button>
       </div>
-    </div>
+    ` : ''}
 
     <div id="files-region">
       ${items.length === 0 ? renderEmptyState() : renderItemsCollection(items)}
     </div>
   `;
 
-  // Bind search without losing focus
+  // Live search without losing focus
   const searchInput = container.querySelector('#fh-search-input');
   const clearBtn = container.querySelector('#btn-clear-search');
   searchInput?.addEventListener('input', (e) => {
@@ -345,17 +415,18 @@ function renderFilesTab(container) {
     if (clearBtn) clearBtn.style.display = state.searchQuery ? '' : 'none';
     const region = document.getElementById('files-region');
     const updated = getVisibleFilesForBrowse();
-    const meta = container.querySelector('.list-meta');
-    if (meta) meta.textContent = t('itemsCount', updated.length);
+    const countEl = document.getElementById('files-count-label');
+    if (countEl) countEl.textContent = t('itemsCount', updated.length);
     if (region) {
       region.innerHTML = updated.length === 0 ? renderEmptyState() : renderItemsCollection(updated);
       bindItemEvents(region);
-      ensureThumbnails(updated);
+      hydrateThumbnails(updated);
     }
   });
   clearBtn?.addEventListener('click', () => {
     state.searchQuery = '';
     render();
+    setTimeout(() => document.getElementById('fh-search-input')?.focus(), 30);
   });
 
   // Install banner
@@ -366,13 +437,7 @@ function renderFilesTab(container) {
     render();
   });
 
-  // Quick actions
-  container.querySelector('#qa-import')?.addEventListener('click', () => triggerFileInput('input-files'));
-  container.querySelector('#qa-photos')?.addEventListener('click', () => triggerFileInput('input-media'));
-  container.querySelector('#qa-folder')?.addEventListener('click', handleCreateFolder);
-  container.querySelector('#qa-note')?.addEventListener('click', () => openTextEditorSheet(null));
-
-  // Breadcrumbs
+  // Context strip controls
   container.querySelectorAll('[data-crumb-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.currentFolderId = btn.dataset.crumbId || null;
@@ -380,7 +445,14 @@ function renderFilesTab(container) {
     });
   });
 
-  // Tag filters
+  container.querySelector('#btn-toggle-tags')?.addEventListener('click', () => {
+    state.tagsOpen = !state.tagsOpen;
+    if (!state.tagsOpen) state.tagFilter = null;
+    render();
+  });
+
+  container.querySelector('#btn-strip-import')?.addEventListener('click', () => triggerFileInput('input-files'));
+
   container.querySelectorAll('[data-tag-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const val = btn.dataset.tagFilter || null;
@@ -389,31 +461,23 @@ function renderFilesTab(container) {
     });
   });
 
-  // Sort & View toggle
-  container.querySelector('#btn-sort-menu')?.addEventListener('click', openSortSheet);
-  container.querySelector('#btn-view-toggle')?.addEventListener('click', () => {
-    state.viewMode = state.viewMode === 'list' ? 'grid' : 'list';
-    try { localStorage.setItem('fh_view', state.viewMode); } catch {}
-    render();
-  });
-
-  // Empty state buttons & file rows
   const region = container.querySelector('#files-region');
   bindItemEvents(region);
-  ensureThumbnails(items);
+  hydrateThumbnails(items);
 }
 
 function renderEmptyState() {
   const isFiltered = Boolean(state.searchQuery || state.tagFilter);
   return `
     <div class="empty-state">
-      <div class="empty-icon">${isFiltered ? Icons.search(28) : Icons.folder(30)}</div>
+      <div class="empty-icon">${isFiltered ? Icons.search(26) : Icons.folder(28)}</div>
       <h3 class="empty-title">${escapeHtml(isFiltered ? t('emptySearchTitle') : t('emptyFolderTitle'))}</h3>
       <p class="empty-desc">${escapeHtml(isFiltered ? t('emptySearchDesc') : t('emptyFolderDesc'))}</p>
       ${!isFiltered ? `
         <div class="empty-actions">
-          <button type="button" class="pill-btn solid" data-empty-act="import">${Icons.upload(16)} ${escapeHtml(t('importFilesBtn'))}</button>
-          <button type="button" class="pill-btn" data-empty-act="demo">${Icons.sparkles(16)} ${escapeHtml(t('loadDemoBtn'))}</button>
+          <button type="button" class="pill-btn solid" data-empty-act="import">${Icons.upload(15)} ${escapeHtml(t('importFilesBtn'))}</button>
+          <button type="button" class="pill-btn" data-empty-act="photos">${Icons.image(15)} ${escapeHtml(t('qaPhotos'))}</button>
+          <button type="button" class="pill-btn subtle" data-empty-act="demo">${Icons.sparkles(15)} ${escapeHtml(t('loadDemoBtn'))}</button>
         </div>
       ` : ''}
     </div>
@@ -421,13 +485,14 @@ function renderEmptyState() {
 }
 
 function renderItemsCollection(items) {
-  if (state.viewMode === 'grid') {
+  if (state.viewMode === 'grid3' || state.viewMode === 'grid2') {
+    const isGrid2 = state.viewMode === 'grid2';
     return `
-      <div class="file-grid">
+      <div class="file-grid ${isGrid2 ? 'grid-2' : ''}">
         ${items.map((item) => {
           const cat = getFileCategory(item);
           const selected = state.selectedIds.has(item.id);
-          const thumbUrl = cat === 'image' ? getThumbUrl(item) : null;
+          const thumb = Thumbnails.getCachedThumbSync(item);
           const subText = item.type === 'folder'
             ? t('itemsCount', countFolderChildren(item.id))
             : formatBytes(item.size);
@@ -436,15 +501,15 @@ function renderItemsCollection(items) {
               <div class="file-card-preview ${cat}">
                 ${state.selectMode ? `
                   <div class="card-check-overlay">
-                    <span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(13) : ''}</span>
+                    <span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>
                   </div>
                 ` : `
                   <button type="button" class="card-more-overlay" data-more-id="${item.id}" aria-label="Actions">
-                    ${Icons.more(16)}
+                    ${Icons.more(14)}
                   </button>
                 `}
-                <div data-thumb-id="${item.id}" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;">
-                  ${thumbUrl ? `<img src="${thumbUrl}" alt="" loading="lazy" />` : categoryIcon(cat, 38)}
+                <div data-thumb-id="${item.id}" data-thumb-kind="grid" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;position:relative;">
+                  ${renderThumbInner(item, cat, thumb, true)}
                 </div>
               </div>
               <div class="file-card-body">
@@ -452,7 +517,7 @@ function renderItemsCollection(items) {
                 <div class="file-card-meta">
                   <span>${escapeHtml(subText)}</span>
                   <span class="tag-dots">
-                    ${item.starred ? `<span class="star-badge">${Icons.star(12, true)}</span>` : ''}
+                    ${item.starred ? `<span class="star-badge">${Icons.star(10, true)}</span>` : ''}
                     ${renderTagDots(item.tags)}
                   </span>
                 </div>
@@ -469,31 +534,35 @@ function renderItemsCollection(items) {
       ${items.map((item) => {
         const cat = getFileCategory(item);
         const selected = state.selectedIds.has(item.id);
-        const thumbUrl = cat === 'image' ? getThumbUrl(item) : null;
+        const thumb = Thumbnails.getCachedThumbSync(item);
         const sizeLabel = item.type === 'folder'
           ? t('itemsCount', countFolderChildren(item.id))
           : formatBytes(item.size);
+        let extraMeta = '';
+        if (cat === 'video' && thumb?.duration > 0) extraMeta = `• ${Thumbnails.formatDuration(thumb.duration)}`;
+        else if (cat === 'pdf' && thumb?.pageCount > 0) extraMeta = `• ${thumb.pageCount}p`;
         return `
           <div class="file-row ${selected ? 'selected' : ''}" data-item-id="${item.id}">
-            ${state.selectMode ? `<span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(13) : ''}</span>` : ''}
-            <div class="file-thumb ${cat}" data-thumb-id="${item.id}">
-              ${thumbUrl ? `<img src="${thumbUrl}" alt="" loading="lazy" />` : categoryIcon(cat, 22)}
+            ${state.selectMode ? `<span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>` : ''}
+            <div class="file-thumb ${cat}" data-thumb-id="${item.id}" data-thumb-kind="list">
+              ${renderThumbInner(item, cat, thumb, false)}
             </div>
             <div class="file-info">
               <div class="file-name-line">
                 <span class="file-name">${escapeHtml(item.name)}</span>
-                ${item.starred ? `<span class="star-badge">${Icons.star(13, true)}</span>` : ''}
+                ${item.starred ? `<span class="star-badge">${Icons.star(12, true)}</span>` : ''}
               </div>
               <div class="file-sub">
                 <span>${escapeHtml(sizeLabel)}</span>
+                <span data-meta-extra="${item.id}">${escapeHtml(extraMeta)}</span>
                 <span>•</span>
                 <span>${escapeHtml(formatDate(item.updatedAt))}</span>
-                ${item.tags && item.tags.length ? `<span>•</span><span class="tag-dots">${renderTagDots(item.tags)}</span>` : ''}
+                ${item.tags && item.tags.length ? `<span class="tag-dots">${renderTagDots(item.tags)}</span>` : ''}
               </div>
             </div>
             ${!state.selectMode ? `
               <button type="button" class="row-more-btn" data-more-id="${item.id}" aria-label="Actions">
-                ${Icons.more(18)}
+                ${Icons.more(17)}
               </button>
             ` : ''}
           </div>
@@ -513,6 +582,7 @@ function renderTagDots(tags = []) {
 function bindItemEvents(rootEl) {
   if (!rootEl) return;
   rootEl.querySelector('[data-empty-act="import"]')?.addEventListener('click', () => triggerFileInput('input-files'));
+  rootEl.querySelector('[data-empty-act="photos"]')?.addEventListener('click', () => triggerFileInput('input-media'));
   rootEl.querySelector('[data-empty-act="demo"]')?.addEventListener('click', handleLoadDemo);
 
   rootEl.querySelectorAll('[data-more-id]').forEach((btn) => {
@@ -539,6 +609,7 @@ function bindItemEvents(rootEl) {
       if (item.type === 'folder') {
         state.tab = 'files';
         state.searchQuery = '';
+        state.searchOpen = false;
         state.tagFilter = null;
         state.currentFolderId = item.id;
         render();
@@ -558,13 +629,13 @@ function renderRecentTab(container) {
   let listToBind = [];
 
   if (state.recentSegment === 'recent') {
-    listToBind = [...activeFiles].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 40);
+    listToBind = [...activeFiles].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 60);
     bodyHtml = listToBind.length ? renderItemsCollection(listToBind) : renderEmptyState();
   } else if (state.recentSegment === 'starred') {
     listToBind = activeAll.filter((i) => i.starred).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     bodyHtml = listToBind.length ? renderItemsCollection(listToBind) : `
       <div class="empty-state">
-        <div class="empty-icon">${Icons.star(28)}</div>
+        <div class="empty-icon">${Icons.star(26)}</div>
         <h3 class="empty-title">${escapeHtml(getLang() === 'vi' ? 'Chưa có mục gắn sao' : 'No Starred Items')}</h3>
         <p class="empty-desc">${escapeHtml(getLang() === 'vi' ? 'Chạm biểu tượng ••• ở bất kỳ tệp nào để gắn sao truy cập nhanh.' : 'Tap ••• on any file or folder to star it for quick access.')}</p>
       </div>
@@ -595,7 +666,7 @@ function renderRecentTab(container) {
       const catMeta = cats.find((c) => c.id === state.categoryFilter);
       bodyHtml = `
         <div class="list-toolbar">
-          <button type="button" class="pill-btn subtle" id="btn-cat-back">${Icons.chevronLeft(16)} ${escapeHtml(catMeta?.label || '')}</button>
+          <button type="button" class="pill-btn subtle" id="btn-cat-back">${Icons.chevronLeft(15)} ${escapeHtml(catMeta?.label || '')}</button>
           <span class="list-meta">${escapeHtml(t('itemsCount', listToBind.length))}</span>
         </div>
         ${listToBind.length ? renderItemsCollection(listToBind) : renderEmptyState()}
@@ -607,12 +678,12 @@ function renderRecentTab(container) {
             const st = counts[c.id] || { n: 0, size: 0 };
             return `
               <button type="button" class="tool-card" data-open-cat="${c.id}">
-                <div class="tool-icon" style="background:${c.color}1F;color:${c.color};">${categoryIcon(c.id, 22)}</div>
+                <div class="tool-icon" style="background:${c.color}1F;color:${c.color};">${categoryIcon(c.id, 21)}</div>
                 <div class="tool-body">
                   <div class="tool-title">${escapeHtml(c.label)}</div>
                   <div class="tool-desc">${escapeHtml(t('itemsCount', st.n))} • ${escapeHtml(formatBytes(st.size))}</div>
                 </div>
-                ${Icons.chevronRight(18)}
+                ${Icons.chevronRight(16)}
               </button>
             `;
           }).join('')}
@@ -622,12 +693,6 @@ function renderRecentTab(container) {
   }
 
   container.innerHTML = `
-    <div class="page-header">
-      <div>
-        <h1 class="page-title">${escapeHtml(t('recentTitle'))}</h1>
-      </div>
-    </div>
-
     <div class="segmented">
       <button type="button" class="segmented-btn ${state.recentSegment === 'recent' ? 'active' : ''}" data-seg="recent">${escapeHtml(t('segRecent'))}</button>
       <button type="button" class="segmented-btn ${state.recentSegment === 'starred' ? 'active' : ''}" data-seg="starred">${escapeHtml(t('segStarred'))}</button>
@@ -657,7 +722,7 @@ function renderRecentTab(container) {
   });
 
   bindItemEvents(container.querySelector('#recent-body'));
-  ensureThumbnails(listToBind);
+  hydrateThumbnails(listToBind);
 }
 
 // ---------- TAB 3: POWER TOOLS & STORAGE ----------
@@ -698,17 +763,10 @@ function renderToolsTab(container) {
   }).join('');
 
   container.innerHTML = `
-    <div class="page-header">
-      <div>
-        <h1 class="page-title">${escapeHtml(t('toolsTitle'))}</h1>
-        <p class="page-subtitle">${escapeHtml(t('toolsSub'))}</p>
-      </div>
-    </div>
-
     <div class="storage-card">
       <div class="storage-header">
         <div>
-          <div style="font-size:12.5px;font-weight:600;color:var(--text-secondary);">${escapeHtml(t('storageUsed'))}</div>
+          <div style="font-size:12px;font-weight:600;color:var(--text-secondary);">${escapeHtml(t('storageUsed'))}</div>
           <div class="storage-used">${escapeHtml(formatBytes(st.totalSize))}</div>
         </div>
         <div class="storage-quota">
@@ -722,57 +780,57 @@ function renderToolsTab(container) {
 
     <div class="tools-grid">
       <button type="button" class="tool-card" id="tool-duplicates">
-        <div class="tool-icon" style="background:rgba(255,59,48,0.11);color:#DC2626;">${Icons.layers(22)}</div>
+        <div class="tool-icon" style="background:rgba(255,59,48,0.11);color:#DC2626;">${Icons.layers(20)}</div>
         <div class="tool-body">
           <div class="tool-title">${escapeHtml(t('toolDupTitle'))}</div>
           <div class="tool-desc">${escapeHtml(t('toolDupDesc'))}</div>
         </div>
-        ${Icons.chevronRight(18)}
+        ${Icons.chevronRight(16)}
       </button>
 
       <button type="button" class="tool-card" id="tool-large">
-        <div class="tool-icon" style="background:rgba(245,158,11,0.13);color:#D97706;">${Icons.sliders(22)}</div>
+        <div class="tool-icon" style="background:rgba(245,158,11,0.13);color:#D97706;">${Icons.sliders(20)}</div>
         <div class="tool-body">
           <div class="tool-title">${escapeHtml(t('toolBigTitle'))}</div>
           <div class="tool-desc">${escapeHtml(t('toolBigDesc'))}</div>
         </div>
-        ${Icons.chevronRight(18)}
+        ${Icons.chevronRight(16)}
       </button>
 
       <button type="button" class="tool-card" id="tool-batch-rename">
-        <div class="tool-icon" style="background:rgba(0,122,255,0.12);color:#007AFF;">${Icons.edit(22)}</div>
+        <div class="tool-icon" style="background:rgba(0,122,255,0.12);color:#007AFF;">${Icons.edit(20)}</div>
         <div class="tool-body">
           <div class="tool-title">${escapeHtml(t('toolRenameTitle'))}</div>
           <div class="tool-desc">${escapeHtml(t('toolRenameDesc'))}</div>
         </div>
-        ${Icons.chevronRight(18)}
+        ${Icons.chevronRight(16)}
       </button>
 
       <button type="button" class="tool-card" id="tool-image-opt">
-        <div class="tool-icon" style="background:rgba(14,165,233,0.13);color:#0284C7;">${Icons.image(22)}</div>
+        <div class="tool-icon" style="background:rgba(14,165,233,0.13);color:#0284C7;">${Icons.image(20)}</div>
         <div class="tool-body">
           <div class="tool-title">${escapeHtml(t('toolImgTitle'))}</div>
           <div class="tool-desc">${escapeHtml(t('toolImgDesc'))}</div>
         </div>
-        ${Icons.chevronRight(18)}
+        ${Icons.chevronRight(16)}
       </button>
 
       <button type="button" class="tool-card" id="tool-editor">
-        <div class="tool-icon" style="background:rgba(88,86,214,0.12);color:#4F46E5;">${Icons.code(22)}</div>
+        <div class="tool-icon" style="background:rgba(88,86,214,0.12);color:#4F46E5;">${Icons.code(20)}</div>
         <div class="tool-body">
           <div class="tool-title">${escapeHtml(t('toolEditorTitle'))}</div>
           <div class="tool-desc">${escapeHtml(t('toolEditorDesc'))}</div>
         </div>
-        ${Icons.chevronRight(18)}
+        ${Icons.chevronRight(16)}
       </button>
 
       <button type="button" class="tool-card" id="tool-backup-zip">
-        <div class="tool-icon" style="background:rgba(36,180,126,0.13);color:#059669;">${Icons.archive(22)}</div>
+        <div class="tool-icon" style="background:rgba(36,180,126,0.13);color:#059669;">${Icons.archive(20)}</div>
         <div class="tool-body">
           <div class="tool-title">${escapeHtml(t('toolZipTitle'))}</div>
           <div class="tool-desc">${escapeHtml(t('toolZipDesc'))}</div>
         </div>
-        ${Icons.chevronRight(18)}
+        ${Icons.chevronRight(16)}
       </button>
     </div>
   `;
@@ -795,31 +853,25 @@ function renderManageTab(container) {
     .sort((a, b) => (b.trashedAt || 0) - (a.trashedAt || 0));
 
   container.innerHTML = `
-    <div class="page-header">
-      <div>
-        <h1 class="page-title">${escapeHtml(t('manageTitle'))}</h1>
-      </div>
-    </div>
-
     <div class="ios-section-title" style="display:flex;justify-content:space-between;align-items:center;">
       <span>${escapeHtml(t('trashTitle'))} (${trashed.length})</span>
-      ${trashed.length ? `<button type="button" class="pill-btn danger" id="btn-empty-trash" style="height:28px;font-size:12px;">${escapeHtml(t('emptyTrashBtn'))}</button>` : ''}
+      ${trashed.length ? `<button type="button" class="pill-btn danger" id="btn-empty-trash" style="height:26px;font-size:11.5px;">${escapeHtml(t('emptyTrashBtn'))}</button>` : ''}
     </div>
 
     <div class="ios-card">
       ${trashed.length === 0 ? `
-        <div style="padding:20px 16px;text-align:center;color:var(--text-secondary);font-size:14px;">
+        <div style="padding:16px;text-align:center;color:var(--text-secondary);font-size:13.5px;">
           ${escapeHtml(t('trashEmpty'))}
         </div>
       ` : trashed.map((item) => `
         <div class="file-row" data-trash-id="${item.id}">
-          <div class="file-thumb ${getFileCategory(item)}">${categoryIcon(getFileCategory(item), 20)}</div>
+          <div class="file-thumb ${getFileCategory(item)}">${categoryIcon(getFileCategory(item), 19)}</div>
           <div class="file-info">
             <div class="file-name">${escapeHtml(item.name)}</div>
             <div class="file-sub">${escapeHtml(item.type === 'folder' ? 'Folder' : formatBytes(item.size))} • ${escapeHtml(formatDate(item.trashedAt))}</div>
           </div>
-          <button type="button" class="pill-btn" data-restore-id="${item.id}" style="height:32px;font-size:12.5px;">${escapeHtml(t('actRestore'))}</button>
-          <button type="button" class="icon-btn" data-perm-del-id="${item.id}" style="color:var(--danger);width:32px;height:32px;" aria-label="Delete">${Icons.trash(16)}</button>
+          <button type="button" class="pill-btn" data-restore-id="${item.id}" style="height:28px;font-size:12px;">${escapeHtml(t('actRestore'))}</button>
+          <button type="button" class="icon-btn" data-perm-del-id="${item.id}" style="color:var(--danger);width:30px;height:30px;" aria-label="Delete">${Icons.trash(15)}</button>
         </div>
       `).join('')}
     </div>
@@ -828,7 +880,7 @@ function renderManageTab(container) {
     <div class="ios-card">
       <button type="button" class="setting-row" id="set-lang">
         <div class="setting-left">
-          <div class="setting-icon" style="background:rgba(0,122,255,0.12);color:#007AFF;">${Icons.globe(18)}</div>
+          <div class="setting-icon" style="background:rgba(0,122,255,0.12);color:#007AFF;">${Icons.globe(17)}</div>
           <div>
             <div class="setting-title">${escapeHtml(t('langLabel'))}</div>
             <div class="setting-sub">${escapeHtml(t('langSub'))}</div>
@@ -836,48 +888,48 @@ function renderManageTab(container) {
         </div>
         <div class="setting-right">
           <span>${getLang() === 'vi' ? 'Tiếng Việt' : 'English'}</span>
-          ${Icons.chevronRight(16)}
+          ${Icons.chevronRight(15)}
         </div>
       </button>
 
       <button type="button" class="setting-row" id="set-install">
         <div class="setting-left">
-          <div class="setting-icon" style="background:rgba(36,180,126,0.13);color:#059669;">${Icons.phone(18)}</div>
+          <div class="setting-icon" style="background:rgba(36,180,126,0.13);color:#059669;">${Icons.phone(17)}</div>
           <div>
             <div class="setting-title">${escapeHtml(t('installTitle'))}</div>
             <div class="setting-sub">${escapeHtml(t('installSub'))}</div>
           </div>
         </div>
-        <div class="setting-right">${Icons.chevronRight(16)}</div>
+        <div class="setting-right">${Icons.chevronRight(15)}</div>
       </button>
 
       <button type="button" class="setting-row" id="set-demo">
         <div class="setting-left">
-          <div class="setting-icon" style="background:rgba(245,158,11,0.13);color:#D97706;">${Icons.sparkles(18)}</div>
+          <div class="setting-icon" style="background:rgba(245,158,11,0.13);color:#D97706;">${Icons.sparkles(17)}</div>
           <div>
             <div class="setting-title">${escapeHtml(t('demoTitle'))}</div>
             <div class="setting-sub">${escapeHtml(t('demoSub'))}</div>
           </div>
         </div>
-        <div class="setting-right">${Icons.chevronRight(16)}</div>
+        <div class="setting-right">${Icons.chevronRight(15)}</div>
       </button>
 
       <button type="button" class="setting-row" id="set-reset">
         <div class="setting-left">
-          <div class="setting-icon" style="background:rgba(255,59,48,0.11);color:#DC2626;">${Icons.trash(18)}</div>
+          <div class="setting-icon" style="background:rgba(255,59,48,0.11);color:#DC2626;">${Icons.trash(17)}</div>
           <div>
             <div class="setting-title" style="color:var(--danger);">${escapeHtml(t('resetTitle'))}</div>
             <div class="setting-sub">${escapeHtml(t('resetSub'))}</div>
           </div>
         </div>
-        <div class="setting-right">${Icons.chevronRight(16)}</div>
+        <div class="setting-right">${Icons.chevronRight(15)}</div>
       </button>
     </div>
 
     <div class="info-callout">
       ${t('iosNoteHtml')}
-      <div style="margin-top:8px;font-size:12px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.0
+      <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.1
       </div>
     </div>
   `;
@@ -907,6 +959,7 @@ function renderManageTab(container) {
   container.querySelectorAll('[data-perm-del-id]').forEach((b) => {
     b.addEventListener('click', async (e) => {
       e.stopPropagation();
+      Thumbnails.clearMemoryThumbCache(b.dataset.permDelId);
       await Storage.deleteForever([b.dataset.permDelId]);
       showToast(t('toastDeleted'), 'success');
       await refreshData();
@@ -928,8 +981,7 @@ function renderManageTab(container) {
     });
     if (!ok) return;
     await Storage.resetAllData();
-    thumbCache.forEach((u) => URL.revokeObjectURL(u));
-    thumbCache.clear();
+    Thumbnails.clearMemoryThumbCache();
     state.currentFolderId = null;
     showToast(t('toastResetDone'), 'success');
     await refreshData();
@@ -960,12 +1012,12 @@ function renderSelectionBar() {
   }
   bar.classList.add('visible');
   bar.innerHTML = `
-    <button type="button" class="sel-action-btn" data-sel="move">${Icons.move(19)}<span>${escapeHtml(t('selMove'))}</span></button>
-    <button type="button" class="sel-action-btn" data-sel="rename">${Icons.edit(19)}<span>${escapeHtml(t('selRename'))}</span></button>
-    <button type="button" class="sel-action-btn" data-sel="zip">${Icons.archive(19)}<span>${escapeHtml(t('selZip'))}</span></button>
-    <button type="button" class="sel-action-btn" data-sel="tag">${Icons.tag(19)}<span>${escapeHtml(t('selTag'))}</span></button>
-    <button type="button" class="sel-action-btn" data-sel="share">${Icons.share(19)}<span>${escapeHtml(t('selShare'))}</span></button>
-    <button type="button" class="sel-action-btn danger" data-sel="trash">${Icons.trash(19)}<span>${escapeHtml(t('selDelete'))}</span></button>
+    <button type="button" class="sel-action-btn" data-sel="move">${Icons.move(18)}<span>${escapeHtml(t('selMove'))}</span></button>
+    <button type="button" class="sel-action-btn" data-sel="rename">${Icons.edit(18)}<span>${escapeHtml(t('selRename'))}</span></button>
+    <button type="button" class="sel-action-btn" data-sel="zip">${Icons.archive(18)}<span>${escapeHtml(t('selZip'))}</span></button>
+    <button type="button" class="sel-action-btn" data-sel="tag">${Icons.tag(18)}<span>${escapeHtml(t('selTag'))}</span></button>
+    <button type="button" class="sel-action-btn" data-sel="share">${Icons.share(18)}<span>${escapeHtml(t('selShare'))}</span></button>
+    <button type="button" class="sel-action-btn danger" data-sel="trash">${Icons.trash(18)}<span>${escapeHtml(t('selDelete'))}</span></button>
   `;
 
   const ids = Array.from(state.selectedIds);
@@ -987,10 +1039,10 @@ function renderSelectionBar() {
 function renderBottomTabs() {
   const trashCount = state.stats?.trashCount || 0;
   const tabs = [
-    { id: 'files',  label: t('tabFiles'),  icon: Icons.folder(22) },
-    { id: 'recent', label: t('tabRecent'), icon: Icons.clock(22) },
-    { id: 'tools',  label: t('tabTools'),  icon: Icons.wrench(22) },
-    { id: 'manage', label: t('tabManage'), icon: Icons.sliders(22), badge: trashCount },
+    { id: 'files',  label: t('tabFiles'),  icon: Icons.folder(20) },
+    { id: 'recent', label: t('tabRecent'), icon: Icons.clock(20) },
+    { id: 'tools',  label: t('tabTools'),  icon: Icons.wrench(20) },
+    { id: 'manage', label: t('tabManage'), icon: Icons.sliders(20), badge: trashCount },
   ];
   const el = document.getElementById('bottom-tabs-inner');
   el.innerHTML = tabs.map((tb) => `
@@ -1027,13 +1079,13 @@ function triggerFileInput(id) {
 function openAddActionSheet() {
   openActionSheet(t('qaImport'), [
     [
-      { label: t('importFilesBtn'), icon: Icons.upload(19), onClick: () => triggerFileInput('input-files') },
-      { label: t('qaPhotos'), icon: Icons.image(19), onClick: () => triggerFileInput('input-media') },
-      { label: t('importFolderBtn'), icon: Icons.folder(19), onClick: () => triggerFileInput('input-folder') },
+      { label: t('importFilesBtn'), icon: Icons.upload(18), onClick: () => triggerFileInput('input-files') },
+      { label: t('qaPhotos'), icon: Icons.image(18), onClick: () => triggerFileInput('input-media') },
+      { label: t('importFolderBtn'), icon: Icons.folder(18), onClick: () => triggerFileInput('input-folder') },
     ],
     [
-      { label: t('qaFolder'), icon: Icons.folderPlus(19), onClick: handleCreateFolder },
-      { label: t('qaNote') + ' (.md / .txt / .json)', icon: Icons.notePlus(19), onClick: () => openTextEditorSheet(null) },
+      { label: t('qaFolder'), icon: Icons.folderPlus(18), onClick: handleCreateFolder },
+      { label: t('qaNote') + ' (.md / .txt / .json)', icon: Icons.notePlus(18), onClick: () => openTextEditorSheet(null) },
     ],
   ]);
 }
@@ -1049,7 +1101,7 @@ function openSortSheet() {
     getLang() === 'vi' ? 'Sắp xếp theo' : 'Sort By',
     [opts.map((o) => ({
       label: o.label + (state.sortBy === o.id ? ' ✓' : ''),
-      icon: Icons.sort(18),
+      icon: Icons.sort(17),
       onClick: () => {
         state.sortBy = o.id;
         try { localStorage.setItem('fh_sort', o.id); } catch {}
@@ -1067,40 +1119,40 @@ function openItemActionSheet(item) {
 
   const primaryGroup = [];
   if (item.type === 'file') {
-    primaryGroup.push({ label: t('actOpen'), icon: Icons.eye(19), onClick: () => openItemPreview(item) });
+    primaryGroup.push({ label: t('actOpen'), icon: Icons.eye(18), onClick: () => openItemPreview(item) });
     if (editable) {
-      primaryGroup.push({ label: t('actEdit'), icon: Icons.edit(19), onClick: () => openTextEditorSheet(item) });
+      primaryGroup.push({ label: t('actEdit'), icon: Icons.edit(18), onClick: () => openTextEditorSheet(item) });
     }
     if (isZip) {
-      primaryGroup.push({ label: t('actInspectZip'), icon: Icons.archive(19), onClick: () => openZipInspectorSheet(item) });
+      primaryGroup.push({ label: t('actInspectZip'), icon: Icons.archive(18), onClick: () => openZipInspectorSheet(item) });
     }
     if (isImg) {
-      primaryGroup.push({ label: t('actOptimizeImg'), icon: Icons.sparkles(19), onClick: () => openImageOptimizerSheet(item) });
+      primaryGroup.push({ label: t('actOptimizeImg'), icon: Icons.sparkles(18), onClick: () => openImageOptimizerSheet(item) });
     }
-    primaryGroup.push({ label: t('actShare'), icon: Icons.share(19), onClick: () => handleShareItems([item]) });
-    primaryGroup.push({ label: t('actDownload'), icon: Icons.download(19), onClick: () => handleShareItems([item], true) });
+    primaryGroup.push({ label: t('actShare'), icon: Icons.share(18), onClick: () => handleShareItems([item]) });
+    primaryGroup.push({ label: t('actDownload'), icon: Icons.download(18), onClick: () => handleShareItems([item], true) });
   } else {
     primaryGroup.push({
       label: t('actOpen'),
-      icon: Icons.folder(19),
+      icon: Icons.folder(18),
       onClick: () => { state.tab = 'files'; state.currentFolderId = item.id; render(); },
     });
   }
 
   const orgGroup = [
-    { label: t('actRename'), icon: Icons.edit(19), onClick: () => handleRenameSingle(item) },
-    { label: item.starred ? t('actUnstar') : t('actStar'), icon: Icons.star(19, item.starred), onClick: () => handleToggleStar(item) },
-    { label: t('actTags'), icon: Icons.tag(19), onClick: () => openTagPickerSheet([item.id], item.tags || []) },
-    { label: t('actMove'), icon: Icons.move(19), onClick: () => openFolderPickerSheet([item.id], 'move') },
-    { label: t('actCopy'), icon: Icons.copy(19), onClick: () => openFolderPickerSheet([item.id], 'copy') },
-    { label: t('actZip'), icon: Icons.archive(19), onClick: () => handleCompressZip([item.id], item.name) },
-    { label: t('actInfo'), icon: Icons.info(19), onClick: () => openItemInfoSheet(item) },
+    { label: t('actRename'), icon: Icons.edit(18), onClick: () => handleRenameSingle(item) },
+    { label: item.starred ? t('actUnstar') : t('actStar'), icon: Icons.star(18, item.starred), onClick: () => handleToggleStar(item) },
+    { label: t('actTags'), icon: Icons.tag(18), onClick: () => openTagPickerSheet([item.id], item.tags || []) },
+    { label: t('actMove'), icon: Icons.move(18), onClick: () => openFolderPickerSheet([item.id], 'move') },
+    { label: t('actCopy'), icon: Icons.copy(18), onClick: () => openFolderPickerSheet([item.id], 'copy') },
+    { label: t('actZip'), icon: Icons.archive(18), onClick: () => handleCompressZip([item.id], item.name) },
+    { label: t('actInfo'), icon: Icons.info(18), onClick: () => openItemInfoSheet(item) },
   ];
 
   const dangerGroup = [
     {
       label: t('actTrash'),
-      icon: Icons.trash(19),
+      icon: Icons.trash(18),
       danger: true,
       onClick: async () => {
         await Storage.trashItems([item.id]);
@@ -1147,7 +1199,6 @@ async function handleToggleStar(item) {
 async function handleShareItems(items, forceDownload = false) {
   const fileItems = items.filter((i) => i.type === 'file');
   if (fileItems.length === 0) {
-    // If only folders selected, zip them first
     await handleCompressZip(items.map((i) => i.id));
     return;
   }
@@ -1215,7 +1266,7 @@ async function handleLoadDemo() {
 }
 
 // ==========================================================================
-// Preview / Quick Look Modal
+// Preview / Quick Look Modal (With Native Multi-Page PDF Canvas Viewer!)
 // ==========================================================================
 
 async function openItemPreview(item) {
@@ -1235,17 +1286,23 @@ async function openItemPreview(item) {
     return;
   }
   const url = URL.createObjectURL(blob);
+  let cleanupPdf = null;
 
   let stageHtml = '';
   if (cat === 'image') {
     stageHtml = `<div class="preview-stage"><img src="${url}" alt="${escapeHtml(item.name)}" /></div>`;
   } else if (cat === 'video') {
-    stageHtml = `<div class="preview-stage"><video id="fh-media-el" src="${url}" controls playsinline></video></div>`;
+    stageHtml = `
+      <div class="preview-stage"><video id="fh-media-el" src="${url}" controls playsinline></video></div>
+      <div class="speed-row" style="justify-content:center;margin-bottom:10px;">
+        ${[0.75, 1, 1.25, 1.5, 2].map((sp) => `<button type="button" class="mini-btn ${sp === 1 ? 'active' : ''}" data-speed="${sp}">${sp}x</button>`).join('')}
+      </div>
+    `;
   } else if (cat === 'audio') {
     stageHtml = `
       <div class="preview-stage">
         <div class="preview-audio-box">
-          <div class="file-thumb audio" style="width:68px;height:68px;border-radius:18px;">${Icons.audio(34)}</div>
+          <div class="file-thumb audio" style="width:64px;height:64px;border-radius:16px;">${Icons.audio(32)}</div>
           <audio id="fh-media-el" src="${url}" controls></audio>
           <div class="speed-row">
             ${[0.75, 1, 1.25, 1.5, 2].map((sp) => `<button type="button" class="mini-btn ${sp === 1 ? 'active' : ''}" data-speed="${sp}">${sp}x</button>`).join('')}
@@ -1254,11 +1311,17 @@ async function openItemPreview(item) {
       </div>
     `;
   } else if (cat === 'pdf') {
-    stageHtml = `<div class="preview-stage"><iframe src="${url}" title="${escapeHtml(item.name)}"></iframe></div>`;
+    stageHtml = `
+      <div class="pdf-viewer-stage" id="fh-pdf-stage">
+        <div style="padding:36px 16px;color:var(--text-secondary);font-size:13.5px;">
+          ${escapeHtml(getLang() === 'vi' ? 'Đang kết xuất trang PDF...' : 'Rendering PDF pages...')}
+        </div>
+      </div>
+    `;
   } else {
     stageHtml = `
-      <div class="preview-stage" style="flex-direction:column;gap:12px;padding:30px;">
-        <div class="file-thumb ${cat}" style="width:64px;height:64px;border-radius:16px;">${categoryIcon(cat, 32)}</div>
+      <div class="preview-stage" style="flex-direction:column;gap:10px;padding:28px;">
+        <div class="file-thumb ${cat}" style="width:60px;height:60px;border-radius:15px;">${categoryIcon(cat, 30)}</div>
         <div style="font-weight:600;color:var(--text-secondary);">${escapeHtml(item.mimeType || 'Binary File')}</div>
       </div>
     `;
@@ -1271,14 +1334,17 @@ async function openItemPreview(item) {
       ${stageHtml}
       <div class="meta-grid">
         <div class="meta-box"><div class="meta-k">${escapeHtml(t('sortSize'))}</div><div class="meta-v">${escapeHtml(formatBytes(item.size))}</div></div>
-        <div class="meta-box"><div class="meta-k">MIME</div><div class="meta-v">${escapeHtml(item.mimeType || '—')}</div></div>
+        <div class="meta-box"><div class="meta-k">${escapeHtml(cat === 'pdf' ? (getLang() === 'vi' ? 'Số trang' : 'Pages') : 'MIME')}</div><div class="meta-v" id="prev-meta-right">${escapeHtml(item.mimeType || '—')}</div></div>
       </div>
     `,
     footerHtml: `
-      ${cat === 'image' ? `<button type="button" class="btn btn-secondary" id="prev-opt">${Icons.sparkles(17)} ${escapeHtml(getLang() === 'vi' ? 'Nén ảnh' : 'Optimize')}</button>` : ''}
-      <button type="button" class="btn btn-primary" id="prev-share">${Icons.share(17)} ${escapeHtml(t('actShare'))}</button>
+      ${cat === 'image' ? `<button type="button" class="btn btn-secondary" id="prev-opt">${Icons.sparkles(16)} ${escapeHtml(getLang() === 'vi' ? 'Nén ảnh' : 'Optimize')}</button>` : ''}
+      <button type="button" class="btn btn-primary" id="prev-share">${Icons.share(16)} ${escapeHtml(t('actShare'))}</button>
     `,
-    onClose: () => URL.revokeObjectURL(url),
+    onClose: () => {
+      if (typeof cleanupPdf === 'function') cleanupPdf();
+      URL.revokeObjectURL(url);
+    },
     onMount(backdrop, close) {
       backdrop.querySelectorAll('[data-speed]').forEach((b) => {
         b.addEventListener('click', () => {
@@ -1293,6 +1359,16 @@ async function openItemPreview(item) {
         close();
         setTimeout(() => openImageOptimizerSheet(item), 120);
       });
+
+      if (cat === 'pdf') {
+        const pdfStage = backdrop.querySelector('#fh-pdf-stage');
+        const pageMeta = backdrop.querySelector('#prev-meta-right');
+        Thumbnails.renderPdfViewer(blob, pdfStage, pageMeta)
+          .then((fn) => { cleanupPdf = fn; })
+          .catch(() => {
+            pdfStage.innerHTML = `<iframe src="${url}" style="width:100%;height:60dvh;border:none;background:#fff;" title="${escapeHtml(item.name)}"></iframe>`;
+          });
+      }
     },
   });
 }
@@ -1322,18 +1398,18 @@ async function openTextEditorSheet(existingItem) {
         </div>
       ` : ''}
 
-      <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+      <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
         <button type="button" class="mini-btn ${!previewMode ? 'active' : ''}" id="ed-tab-edit">${escapeHtml(getLang() === 'vi' ? 'Soạn thảo' : 'Edit')}</button>
         <button type="button" class="mini-btn ${previewMode ? 'active' : ''}" id="ed-tab-md">Markdown Preview</button>
         <button type="button" class="mini-btn" id="ed-btn-json">{ } Format JSON</button>
-        <span id="ed-counter" style="margin-left:auto;font-size:12px;color:var(--text-tertiary);align-self:center;"></span>
+        <span id="ed-counter" style="margin-left:auto;font-size:11.5px;color:var(--text-tertiary);align-self:center;"></span>
       </div>
 
       <textarea id="ed-textarea" class="field-textarea" style="${previewMode ? 'display:none;' : ''}" spellcheck="false">${escapeHtml(content)}</textarea>
       <div id="ed-md-view" class="markdown-preview" style="${previewMode ? '' : 'display:none;'}"></div>
     `,
     footerHtml: `
-      ${existingItem ? `<button type="button" class="btn btn-secondary" id="ed-share">${Icons.share(17)} ${escapeHtml(t('selShare'))}</button>` : ''}
+      ${existingItem ? `<button type="button" class="btn btn-secondary" id="ed-share">${Icons.share(16)} ${escapeHtml(t('selShare'))}</button>` : ''}
       <button type="button" class="btn btn-primary" id="ed-save">${escapeHtml(t('save'))}</button>
     `,
     onMount(backdrop, close) {
@@ -1411,17 +1487,17 @@ async function openZipInspectorSheet(item) {
     title: `ZIP: ${item.name}`,
     large: true,
     bodyHtml: `
-      <div style="font-size:13px;color:var(--text-secondary);margin-bottom:10px;">
+      <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:8px;">
         ${escapeHtml(t('itemsCount', files.length))} • ${escapeHtml(formatBytes(item.size))}
       </div>
       <div class="ios-card">
-        ${files.length === 0 ? `<div style="padding:18px;text-align:center;color:var(--text-secondary);">Empty archive</div>` : files.map((entry, idx) => `
-          <div class="file-row" style="min-height:54px;">
+        ${files.length === 0 ? `<div style="padding:16px;text-align:center;color:var(--text-secondary);">Empty archive</div>` : files.map((entry, idx) => `
+          <div class="file-row" style="min-height:48px;">
             <div class="file-info">
-              <div class="file-name" style="font-size:14px;">${escapeHtml(entry.path)}</div>
+              <div class="file-name" style="font-size:13.5px;">${escapeHtml(entry.path)}</div>
               <div class="file-sub">${escapeHtml(formatBytes(entry.uncompressedSize))} (${entry.method === 8 ? 'DEFLATE' : 'STORE'})</div>
             </div>
-            <button type="button" class="pill-btn" data-extract-idx="${idx}" style="height:30px;font-size:12px;">
+            <button type="button" class="pill-btn" data-extract-idx="${idx}" style="height:28px;font-size:11.5px;">
               ${escapeHtml(getLang() === 'vi' ? 'Giải nén' : 'Extract')}
             </button>
           </div>
@@ -1429,7 +1505,7 @@ async function openZipInspectorSheet(item) {
       </div>
     `,
     footerHtml: `
-      <button type="button" class="btn btn-secondary" id="zip-share">${Icons.share(17)} ${escapeHtml(t('selShare'))}</button>
+      <button type="button" class="btn btn-secondary" id="zip-share">${Icons.share(16)} ${escapeHtml(t('selShare'))}</button>
       <button type="button" class="btn btn-primary" id="zip-extract-all">${escapeHtml(getLang() === 'vi' ? 'Giải nén tất cả' : 'Extract All')}</button>
     `,
     onMount(backdrop, close) {
@@ -1542,9 +1618,9 @@ function openBatchRenameSheet(items) {
         </div>
         <div class="field-group">
           <label class="field-label">${escapeHtml(getLang() === 'vi' ? 'Tùy chọn nhanh' : 'Quick Options')}</label>
-          <div style="display:flex;flex-direction:column;gap:6px;padding-top:4px;font-size:13.5px;">
-            <label style="display:flex;align-items:center;gap:8px;"><input id="br-num" type="checkbox" /> ${escapeHtml(getLang() === 'vi' ? 'Đánh số _001, _002' : 'Numbering _001, _002')}</label>
-            <label style="display:flex;align-items:center;gap:8px;"><input id="br-date" type="checkbox" /> ${escapeHtml(getLang() === 'vi' ? 'Thêm ngày hôm nay' : 'Add today date')}</label>
+          <div style="display:flex;flex-direction:column;gap:5px;padding-top:3px;font-size:13px;">
+            <label style="display:flex;align-items:center;gap:7px;"><input id="br-num" type="checkbox" /> ${escapeHtml(getLang() === 'vi' ? 'Đánh số _001, _002' : 'Numbering _001, _002')}</label>
+            <label style="display:flex;align-items:center;gap:7px;"><input id="br-date" type="checkbox" /> ${escapeHtml(getLang() === 'vi' ? 'Thêm ngày hôm nay' : 'Add today date')}</label>
           </div>
         </div>
       </div>
@@ -1615,23 +1691,23 @@ async function openDuplicateFinderSheet() {
     title: t('toolDupTitle'),
     large: true,
     bodyHtml: `
-      <div class="info-callout" style="margin-top:0;margin-bottom:14px;">
+      <div class="info-callout" style="margin-top:0;margin-bottom:10px;">
         ${escapeHtml(getLang() === 'vi'
           ? `Tìm thấy ${groups.length} nhóm tệp trùng lặp hoàn toàn. Có thể giải phóng ${formatBytes(totalReclaim)}.`
           : `Found ${groups.length} exact duplicate group(s). Reclaimable space: ${formatBytes(totalReclaim)}.`)}
       </div>
       ${groups.map((g, gi) => `
-        <div class="ios-card" style="margin-bottom:12px;">
-          <div style="padding:10px 14px;background:#F8FAFC;border-bottom:1px solid var(--divider);font-size:12.5px;font-weight:700;color:var(--text-secondary);">
+        <div class="ios-card" style="margin-bottom:10px;">
+          <div style="padding:8px 12px;background:#F8FAFC;border-bottom:1px solid var(--divider);font-size:12px;font-weight:700;color:var(--text-secondary);">
             #${gi + 1} • ${escapeHtml(formatBytes(g.size))} × ${g.files.length} • <span class="mono">${escapeHtml(g.sha256.slice(0, 12))}</span>
           </div>
           ${g.files.map((f, fi) => `
-            <div class="file-row" style="min-height:54px;">
+            <div class="file-row" style="min-height:50px;">
               <div class="file-info">
-                <div class="file-name" style="font-size:14.5px;">${escapeHtml(f.name)}</div>
+                <div class="file-name" style="font-size:14px;">${escapeHtml(f.name)}</div>
                 <div class="file-sub">${fi === 0 ? `<strong style="color:var(--success);">${escapeHtml(getLang() === 'vi' ? 'Bản gốc mới nhất' : 'Keep newest')}</strong>` : escapeHtml(getLang() === 'vi' ? 'Bản sao dư thừa' : 'Duplicate copy')} • ${escapeHtml(formatDate(f.updatedAt))}</div>
               </div>
-              ${fi > 0 ? `<button type="button" class="pill-btn danger" data-dup-trash="${f.id}" style="height:30px;font-size:12px;">${escapeHtml(t('selDelete'))}</button>` : ''}
+              ${fi > 0 ? `<button type="button" class="pill-btn danger" data-dup-trash="${f.id}" style="height:28px;font-size:11.5px;">${escapeHtml(t('selDelete'))}</button>` : ''}
             </div>
           `).join('')}
         </div>
@@ -1673,18 +1749,23 @@ function openLargeFilesSheet() {
     title: t('toolBigTitle'),
     large: true,
     bodyHtml: biggest.length === 0
-      ? `<div style="padding:24px;text-align:center;color:var(--text-secondary);">${escapeHtml(t('emptyFolderTitle'))}</div>`
-      : `<div class="ios-card">${biggest.map((f) => `
-          <div class="file-row" data-big-open="${f.id}">
-            <div class="file-thumb ${getFileCategory(f)}">${categoryIcon(getFileCategory(f), 20)}</div>
-            <div class="file-info">
-              <div class="file-name">${escapeHtml(f.name)}</div>
-              <div class="file-sub"><strong>${escapeHtml(formatBytes(f.size))}</strong> • ${escapeHtml(formatDate(f.updatedAt))}</div>
+      ? `<div style="padding:20px;text-align:center;color:var(--text-secondary);">${escapeHtml(t('emptyFolderTitle'))}</div>`
+      : `<div class="ios-card">${biggest.map((f) => {
+          const cat = getFileCategory(f);
+          const thumb = Thumbnails.getCachedThumbSync(f);
+          return `
+            <div class="file-row" data-big-open="${f.id}">
+              <div class="file-thumb ${cat}" data-thumb-id="${f.id}" data-thumb-kind="list">${renderThumbInner(f, cat, thumb, false)}</div>
+              <div class="file-info">
+                <div class="file-name">${escapeHtml(f.name)}</div>
+                <div class="file-sub"><strong>${escapeHtml(formatBytes(f.size))}</strong> • ${escapeHtml(formatDate(f.updatedAt))}</div>
+              </div>
+              <button type="button" class="pill-btn danger" data-big-trash="${f.id}" style="height:28px;font-size:11.5px;">${escapeHtml(t('selDelete'))}</button>
             </div>
-            <button type="button" class="pill-btn danger" data-big-trash="${f.id}" style="height:30px;font-size:12px;">${escapeHtml(t('selDelete'))}</button>
-          </div>
-        `).join('')}</div>`,
+          `;
+        }).join('')}</div>`,
     onMount(backdrop, close) {
+      hydrateThumbnails(biggest);
       backdrop.querySelectorAll('[data-big-open]').forEach((row) => {
         row.addEventListener('click', (e) => {
           if (e.target.closest('[data-big-trash]')) return;
@@ -1718,21 +1799,25 @@ function openImagePickerForOptimizer() {
     title: t('toolImgTitle'),
     bodyHtml: `
       <div class="ios-card">
-        ${images.map((img) => `
-          <button type="button" class="setting-row" data-pick-img="${img.id}">
-            <div class="setting-left">
-              <div class="file-thumb image">${Icons.image(20)}</div>
-              <div>
-                <div class="setting-title">${escapeHtml(img.name)}</div>
-                <div class="setting-sub">${escapeHtml(formatBytes(img.size))}</div>
+        ${images.map((img) => {
+          const thumb = Thumbnails.getCachedThumbSync(img);
+          return `
+            <button type="button" class="setting-row" data-pick-img="${img.id}">
+              <div class="setting-left">
+                <div class="file-thumb image" data-thumb-id="${img.id}" data-thumb-kind="list">${renderThumbInner(img, 'image', thumb, false)}</div>
+                <div>
+                  <div class="setting-title">${escapeHtml(img.name)}</div>
+                  <div class="setting-sub">${escapeHtml(formatBytes(img.size))}</div>
+                </div>
               </div>
-            </div>
-            <div class="setting-right">${Icons.chevronRight(16)}</div>
-          </button>
-        `).join('')}
+              <div class="setting-right">${Icons.chevronRight(15)}</div>
+            </button>
+          `;
+        }).join('')}
       </div>
     `,
     onMount(backdrop, close) {
+      hydrateThumbnails(images);
       backdrop.querySelectorAll('[data-pick-img]').forEach((b) => {
         b.addEventListener('click', () => {
           const item = images.find((x) => x.id === b.dataset.pickImg);
@@ -1746,9 +1831,9 @@ function openImagePickerForOptimizer() {
 
 function openImageOptimizerSheet(item) {
   openSheet({
-    title: `${t('actOptimizeImg')}`,
+    title: t('actOptimizeImg'),
     bodyHtml: `
-      <div class="meta-box" style="margin-bottom:14px;">
+      <div class="meta-box" style="margin-bottom:12px;">
         <div class="meta-k">${escapeHtml(item.name)}</div>
         <div class="meta-v">${escapeHtml(getLang() === 'vi' ? 'Dung lượng gốc:' : 'Original size:')} ${escapeHtml(formatBytes(item.size))}</div>
       </div>
@@ -1829,7 +1914,7 @@ function openTagPickerSheet(ids, initialTags = []) {
       <div class="color-picker-row">
         ${COLOR_TAGS.map((tg) => `
           <button type="button" class="color-pill ${chosen.has(tg.id) ? 'selected' : ''}" data-pick-tag="${tg.id}">
-            <span class="chip-dot" style="background:${tg.color};width:12px;height:12px;"></span>
+            <span class="chip-dot" style="background:${tg.color};width:11px;height:11px;"></span>
             <span>${escapeHtml(getLang() === 'vi' ? tg.vi : tg.en)}</span>
           </button>
         `).join('')}
@@ -1869,18 +1954,18 @@ function openFolderPickerSheet(ids, mode = 'move') {
       <div class="ios-card">
         <button type="button" class="setting-row" data-dest-folder="">
           <div class="setting-left">
-            <div class="file-thumb folder" style="width:36px;height:36px;">${Icons.folder(19)}</div>
+            <div class="file-thumb folder" style="width:34px;height:34px;">${Icons.folder(18)}</div>
             <div class="setting-title">${escapeHtml(t('rootName'))} (/)</div>
           </div>
-          <div class="setting-right">${Icons.chevronRight(16)}</div>
+          <div class="setting-right">${Icons.chevronRight(15)}</div>
         </button>
         ${folders.map((f) => `
           <button type="button" class="setting-row" data-dest-folder="${f.id}">
             <div class="setting-left">
-              <div class="file-thumb folder" style="width:36px;height:36px;">${Icons.folder(19)}</div>
+              <div class="file-thumb folder" style="width:34px;height:34px;">${Icons.folder(18)}</div>
               <div class="setting-title">${escapeHtml(f.name)}</div>
             </div>
-            <div class="setting-right">${Icons.chevronRight(16)}</div>
+            <div class="setting-right">${Icons.chevronRight(15)}</div>
           </button>
         `).join('')}
       </div>
@@ -1910,6 +1995,7 @@ function openFolderPickerSheet(ids, mode = 'move') {
 }
 
 function openItemInfoSheet(item) {
+  const thumb = Thumbnails.getCachedThumbSync(item);
   openSheet({
     title: t('actInfo'),
     bodyHtml: `
@@ -1917,9 +2003,12 @@ function openItemInfoSheet(item) {
         <div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Tên mục' : 'Name')}</div><div class="meta-v">${escapeHtml(item.name)}</div></div>
         <div class="meta-box"><div class="meta-k">${escapeHtml(t('sortSize'))}</div><div class="meta-v">${escapeHtml(item.type === 'folder' ? t('itemsCount', countFolderChildren(item.id)) : formatBytes(item.size))}</div></div>
         <div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Lưu trữ' : 'Engine')}</div><div class="meta-v">${escapeHtml((item.storageKind || 'idb').toUpperCase())}</div></div>
+        ${thumb?.width && thumb?.height ? `<div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Kích thước' : 'Dimensions')}</div><div class="meta-v">${thumb.width} × ${thumb.height}</div></div>` : ''}
+        ${thumb?.duration > 0 ? `<div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Thời lượng' : 'Duration')}</div><div class="meta-v">${escapeHtml(Thumbnails.formatDuration(thumb.duration))}</div></div>` : ''}
+        ${thumb?.pageCount > 0 ? `<div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Số trang PDF' : 'PDF Pages')}</div><div class="meta-v">${thumb.pageCount}</div></div>` : ''}
         <div class="meta-box"><div class="meta-k">MIME</div><div class="meta-v">${escapeHtml(item.mimeType || item.type)}</div></div>
         <div class="meta-box"><div class="meta-k">${escapeHtml(getLang() === 'vi' ? 'Cập nhật' : 'Modified')}</div><div class="meta-v">${escapeHtml(new Date(item.updatedAt).toLocaleString())}</div></div>
-        ${item.sha256 ? `<div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">SHA-256</div><div class="meta-v mono" style="font-size:12px;">${escapeHtml(item.sha256)}</div></div>` : ''}
+        ${item.sha256 ? `<div class="meta-box" style="grid-column:1 / -1;"><div class="meta-k">SHA-256</div><div class="meta-v mono" style="font-size:11.5px;">${escapeHtml(item.sha256)}</div></div>` : ''}
       </div>
     `,
   });
@@ -1930,8 +2019,8 @@ function openInstallGuideSheet() {
   openSheet({
     title: t('installTitle'),
     bodyHtml: `
-      <div class="ios-card" style="padding:16px;">
-        <ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:12px;font-size:14.5px;line-height:1.55;color:var(--text-primary);">
+      <div class="ios-card" style="padding:14px;">
+        <ol style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:10px;font-size:14px;line-height:1.5;color:var(--text-primary);">
           <li>${isVi ? 'Mở trang <strong>fileshelper.github.io</strong> bằng trình duyệt <strong>Safari</strong> trên iPhone.' : 'Open <strong>fileshelper.github.io</strong> in <strong>Safari</strong> on your iPhone.'}</li>
           <li>${isVi ? 'Chạm vào nút <strong>Chia sẻ (Share)</strong> — biểu tượng ô vuông có mũi tên hướng lên ở thanh dưới cùng.' : 'Tap the <strong>Share</strong> button (square with upward arrow) at the bottom bar.'}</li>
           <li>${isVi ? 'Cuộn xuống và chọn <strong>"Thêm vào MH chính" (Add to Home Screen)</strong>.' : 'Scroll down and tap <strong>"Add to Home Screen"</strong>.'}</li>
@@ -1968,7 +2057,6 @@ function setupInputsAndDrop() {
   document.getElementById('input-media')?.addEventListener('change', handlePicked);
   document.getElementById('input-folder')?.addEventListener('change', handlePicked);
 
-  // Desktop / iPad Drag & Drop
   const overlay = document.getElementById('drop-overlay');
   let dragDepth = 0;
 
@@ -1999,9 +2087,7 @@ async function registerServiceWorker() {
   if ('serviceWorker' in navigator) {
     try {
       await navigator.serviceWorker.register('./sw.js', { scope: './' });
-    } catch {
-      // Ignore in unsupported contexts
-    }
+    } catch {}
   }
 }
 

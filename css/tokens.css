@@ -75,9 +75,9 @@
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
 
-  --header-height: 54px;
-  --tabbar-height: 58px;
-  --app-max-width: 920px;
+  --header-height: 46px;
+  --tabbar-height: 48px;
+  --app-max-width: 1120px;
 
   /* Motion */
   --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);

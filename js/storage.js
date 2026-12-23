@@ -7,9 +7,10 @@ import { getFileCategory, splitFilename } from './i18n.js';
 import { createZipBlob } from './zip.js';
 
 const DB_NAME = 'FilesHelperDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_ITEMS = 'items';
 const STORE_BLOBS = 'blobs';
+const STORE_THUMBS = 'thumbnails';
 
 let dbPromise = null;
 let opfsDirPromise = null;
@@ -35,6 +36,9 @@ async function openDB() {
         }
         if (!db.objectStoreNames.contains(STORE_BLOBS)) {
           db.createObjectStore(STORE_BLOBS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_THUMBS)) {
+          db.createObjectStore(STORE_THUMBS, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -138,6 +142,31 @@ async function deleteBlob(item) {
     const db = await openDB();
     const tx = db.transaction(STORE_BLOBS, 'readwrite');
     await idbReq(tx.objectStore(STORE_BLOBS).delete(item.id));
+  } catch {}
+  try {
+    const db = await openDB();
+    const tx = db.transaction(STORE_THUMBS, 'readwrite');
+    await idbReq(tx.objectStore(STORE_THUMBS).delete(item.id));
+  } catch {}
+}
+
+export async function getThumbnailCache(id) {
+  const db = await openDB();
+  const tx = db.transaction(STORE_THUMBS, 'readonly');
+  return idbReq(tx.objectStore(STORE_THUMBS).get(id));
+}
+
+export async function putThumbnailCache(record) {
+  const db = await openDB();
+  const tx = db.transaction(STORE_THUMBS, 'readwrite');
+  await idbReq(tx.objectStore(STORE_THUMBS).put(record));
+}
+
+export async function deleteThumbnailCache(id) {
+  try {
+    const db = await openDB();
+    const tx = db.transaction(STORE_THUMBS, 'readwrite');
+    await idbReq(tx.objectStore(STORE_THUMBS).delete(id));
   } catch {}
 }
 
@@ -779,4 +808,96 @@ export async function seedDemoWorkspace() {
     parentId: workFolder.id,
     mimeType: 'application/zip',
   });
+
+  // Sample real 2-page PDF so PDF thumbnails & multi-page Quick Look work immediately!
+  const samplePdf = buildSamplePdfBlob();
+  const pdfItem = await saveFileBlob({
+    name: 'Bao-Cao-FilesHelper-2026.pdf',
+    blob: samplePdf,
+    parentId: null,
+    mimeType: 'application/pdf',
+  });
+  pdfItem.starred = true;
+  pdfItem.tags = ['red'];
+  await putItem(pdfItem);
+}
+
+/**
+ * Generate a crisp, valid 2-page PDF with real vector layout & typography
+ */
+function buildSamplePdfBlob() {
+  const page1Stream = [
+    // Soft light header banner
+    '0.92 0.96 1.0 rg 36 700 523 106 re f',
+    // Blue accent bar
+    '0.00 0.48 1.00 rg 36 798 523 8 re f',
+    // Title
+    'BT /F2 26 Tf 0.06 0.09 0.16 rg 56 756 Td (FilesHelper Pro Report) Tj ET',
+    'BT /F1 13 Tf 0.36 0.40 0.48 rg 56 730 Td (iPhone PWA File Manager  |  fileshelper.github.io) Tj ET',
+    // Card 1
+    '0.97 0.98 0.99 rg 36 530 250 146 re f',
+    '0.88 0.91 0.95 RG 1 w 36 530 250 146 re S',
+    'BT /F2 14 Tf 0.00 0.48 1.00 rg 52 648 Td (Storage Overview) Tj ET',
+    'BT /F1 11 Tf 0.15 0.20 0.28 rg 52 622 Td (100% On-Device Local Vault) Tj ET',
+    'BT /F1 11 Tf 0.15 0.20 0.28 rg 52 602 Td (Zero Cloud Uploads) Tj ET',
+    'BT /F1 11 Tf 0.15 0.20 0.28 rg 52 582 Td (SHA-256 Duplicate Scanner) Tj ET',
+    'BT /F1 11 Tf 0.15 0.20 0.28 rg 52 562 Td (Offline Service Worker) Tj ET',
+    // Card 2
+    '0.97 0.98 0.99 rg 308 530 251 146 re f',
+    '0.88 0.91 0.95 RG 1 w 308 530 251 146 re S',
+    'BT /F2 14 Tf 0.08 0.65 0.42 rg 324 648 Td (Key Capabilities) Tj ET',
+    'BT /F1 11 Tf 0.15 0.20 0.28 rg 324 622 Td (- Batch Rename with Preview) Tj ET',
+    'BT /F1 11 Tf 0.15 0.20 0.28 rg 324 602 Td (- Live ZIP Inspector & Extract) Tj ET',
+    'BT /F1 11 Tf 0.15 0.20 0.28 rg 324 582 Td (- Image / Video / PDF Thumbs) Tj ET',
+    'BT /F1 11 Tf 0.15 0.20 0.28 rg 324 562 Td (- Inline Markdown & JSON) Tj ET',
+    // Visual bar chart illustration
+    'BT /F2 15 Tf 0.06 0.09 0.16 rg 36 492 Td (Media & Document Breakdown) Tj ET',
+    '0.05 0.65 0.91 rg 36 446 390 22 re f',
+    '0.68 0.32 0.87 rg 36 410 300 22 re f',
+    '1.00 0.23 0.19 rg 36 374 220 22 re f',
+    '0.96 0.62 0.04 rg 36 338 155 22 re f',
+    '0.14 0.71 0.49 rg 36 302 260 22 re f',
+    'BT /F1 11 Tf 1 1 1 rg 46 453 Td (Photos & Design Assets - 42%) Tj ET',
+    'BT /F1 11 Tf 1 1 1 rg 46 417 Td (Videos & Clips - 28%) Tj ET',
+    'BT /F1 11 Tf 1 1 1 rg 46 381 Td (PDF Documents - 16%) Tj ET',
+    'BT /F1 11 Tf 1 1 1 rg 46 345 Td (ZIP Archives - 8%) Tj ET',
+    'BT /F1 11 Tf 1 1 1 rg 46 309 Td (Markdown & Code - 6%) Tj ET',
+    // Footer
+    'BT /F1 10 Tf 0.55 0.59 0.66 rg 36 48 Td (Page 1 of 2  -  Generated locally by FilesHelper PWA) Tj ET',
+  ].join('\n');
+
+  const page2Stream = [
+    '0.94 0.97 1.0 rg 36 740 523 66 re f',
+    'BT /F2 20 Tf 0.06 0.09 0.16 rg 54 768 Td (Quick Tips for iPhone Users) Tj ET',
+    'BT /F1 12 Tf 0.18 0.23 0.32 rg 44 696 Td (1. Tap Share in Safari and select "Add to Home Screen".) Tj ET',
+    'BT /F1 12 Tf 0.18 0.23 0.32 rg 44 666 Td (2. Switch between 3-column Grid, 2-column Grid, and Compact List.) Tj ET',
+    'BT /F1 12 Tf 0.18 0.23 0.32 rg 44 636 Td (3. Preview Images, Videos, and Multi-page PDFs with crisp thumbnails.) Tj ET',
+    'BT /F1 12 Tf 0.18 0.23 0.32 rg 44 606 Td (4. Export files back to Apple Files or AirDrop via iOS Share Sheet.) Tj ET',
+    'BT /F1 10 Tf 0.55 0.59 0.66 rg 36 48 Td (Page 2 of 2  -  fileshelper.github.io) Tj ET',
+  ].join('\n');
+
+  const objs = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 7 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 8 0 R >>\nendobj\n',
+    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    '6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n',
+    `7 0 obj\n<< /Length ${page1Stream.length} >>\nstream\n${page1Stream}\nendstream\nendobj\n`,
+    `8 0 obj\n<< /Length ${page2Stream.length} >>\nstream\n${page2Stream}\nendstream\nendobj\n`,
+  ];
+
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const obj of objs) {
+    offsets.push(pdf.length);
+    pdf += obj;
+  }
+  const xrefStart = pdf.length;
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objs.length; i++) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+  return new Blob([pdf], { type: 'application/pdf' });
 }
