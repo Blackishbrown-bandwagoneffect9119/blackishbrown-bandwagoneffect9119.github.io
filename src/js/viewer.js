@@ -79,13 +79,17 @@ export function closeViewer() {
     });
     return;
   }
+  // Kick off exit animation; teardown (via popstate or direct) finishes removal
+  if (root && !root.classList.contains('viewer-out')) {
+    root.classList.add('viewer-out');
+  }
   if (pushed && history.state && history.state.fhViewer) {
     pushed = false;
     const s = session;
-    history.back(); // popstate tears the page down
+    history.back(); // popstate → teardown()
     setTimeout(() => {
       if (current && session === s && !parseHash()) teardown();
-    }, 450);
+    }, 400);
   } else {
     Hist.replace({ fhRoute: true }, baseUrl());
     teardown();
@@ -201,15 +205,32 @@ function teardown() {
   session++;
   runCleanups();
   current = null;
-  if (root) {
-    root.remove();
-    root = null;
-  }
+  const el = root;
+  root = null;
   document.documentElement.classList.remove('viewer-open');
   const shell = document.querySelector('.app-shell');
   if (shell) shell.inert = false;
   document.removeEventListener('keydown', onKeyDown);
   setThemeColor(null);
+
+  if (!el) return;
+  // Finish exit animation if it was started; otherwise remove immediately
+  if (el.classList.contains('viewer-out')) {
+    const done = () => {
+      el.removeEventListener('animationend', done);
+      el.remove();
+    };
+    el.addEventListener('animationend', done);
+    // Safety net if animationend is skipped (reduced motion / background tab)
+    setTimeout(() => {
+      if (el.parentNode) el.remove();
+    }, 320);
+  } else {
+    el.classList.add('viewer-out');
+    setTimeout(() => {
+      if (el.parentNode) el.remove();
+    }, 240);
+  }
 }
 
 function trackUrl(url) {
@@ -269,7 +290,11 @@ async function mount(item, { siblings, edit }) {
   const kind = resolveKind(item);
   current = { item, siblings: siblings || [], kind, cleanups: [], dirty: false, extraSub: '', keyNav: null };
 
+  // Restart enter animation cleanly (important when switching files while open)
   root.className = `viewer-page kind-${kind}`;
+  // Force reflow so animation can replay
+  void root.offsetWidth;
+  root.classList.add('viewer-in');
   root.scrollTop = 0;
   setThemeColor(kind === 'image' ? '#000000' : null);
   root.innerHTML = `
@@ -631,7 +656,9 @@ function renderImage(body, initialBlob, my) {
   const applyZoom = (animate) => {
     const box = getCurrBox();
     if (!box) return;
-    box.style.transition = animate ? 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
+    box.style.transition = animate ? 'transform 280ms cubic-bezier(0.25, 0.9, 0.2, 1)' : 'none';
+    box.style.borderRadius = '';
+    box.style.opacity = '';
     box.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
   };
 
@@ -659,8 +686,9 @@ function renderImage(body, initialBlob, my) {
   };
 
   const setTrackX = (x, durMs = 0) => {
+    // iOS Photos-like decelerate curve (spring-ish, no bounce)
     track.style.transition = durMs > 0
-      ? `transform ${durMs}ms cubic-bezier(0.22, 1, 0.36, 1)`
+      ? `transform ${durMs}ms cubic-bezier(0.25, 0.9, 0.2, 1)`
       : 'none';
     track.style.transform = `translate3d(${x}px, 0, 0)`;
   };
@@ -709,24 +737,28 @@ function renderImage(body, initialBlob, my) {
     if (pendingCommit) finalizeShift(pendingCommit.step);
     const targetIdx = idx + step;
     if (targetIdx < 0 || targetIdx >= imageIds.length) {
-      setTrackX(0, 260);
+      // Spring snap-back with slight overshoot feel
+      setTrackX(0, 320);
       return false;
     }
     const stride = getStride();
     const targetX = -step * stride;
-    const remaining = Math.abs(targetX - dragX);
-    const speed = Math.max(0.8, Math.abs(velocityPxPerMs));
-    const dur = Math.round(Math.max(180, Math.min(300, remaining / speed)));
+    const remaining = Math.max(24, Math.abs(targetX - dragX));
+    // Velocity-driven duration (iOS Photos-like): fast flicks settle quicker
+    const speed = Math.max(0.55, Math.abs(velocityPxPerMs));
+    const dur = Math.round(Math.max(160, Math.min(340, remaining / speed + 40)));
 
     const onEnd = (ev) => {
       if (ev.target !== track || ev.propertyName !== 'transform') return;
       finalizeShift(step);
     };
-    const timer = setTimeout(() => finalizeShift(step), dur + 45);
+    const timer = setTimeout(() => finalizeShift(step), dur + 60);
     pendingCommit = { step, timer, onEnd };
     track.addEventListener('transitionend', onEnd);
-    // Ensure starting position is committed before transitioning
-    requestAnimationFrame(() => setTrackX(targetX, dur));
+    // Double-rAF so the browser commits the current drag frame before animating
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => setTrackX(targetX, dur));
+    });
     return true;
   }
 
@@ -744,11 +776,12 @@ function renderImage(body, initialBlob, my) {
 
   const computeVelocity = () => {
     const now = performance.now();
-    while (samples.length > 2 && now - samples[0].t > 80) samples.shift();
+    // Keep last ~100ms of samples for a more stable flick read on 120Hz screens
+    while (samples.length > 2 && now - samples[0].t > 100) samples.shift();
     if (samples.length < 2) return { vx: 0, vy: 0 };
     const first = samples[0];
     const last = samples[samples.length - 1];
-    const dt = Math.max(8, last.t - first.t);
+    const dt = Math.max(6, last.t - first.t);
     return { vx: (last.x - first.x) / dt, vy: (last.y - first.y) / dt };
   };
 
@@ -826,11 +859,12 @@ function renderImage(body, initialBlob, my) {
     samples.push({ x: e.clientX, y: e.clientY, t: performance.now() });
     if (samples.length > 8) samples.shift();
 
-    if (!moved && Math.hypot(dx, dy) > 6) {
+    if (!moved && Math.hypot(dx, dy) > 5) {
       moved = true;
       if (s > 1.01) {
         mode = 'pan';
-      } else if (Math.abs(dx) >= Math.abs(dy) * 0.85) {
+      } else if (Math.abs(dx) >= Math.abs(dy) * 0.72) {
+        // Prefer horizontal gallery swipe (iOS Photos bias)
         mode = 'swipe';
       } else if (dy > 0) {
         mode = 'dismiss';
@@ -845,17 +879,26 @@ function renderImage(body, initialBlob, my) {
     } else if (mode === 'swipe') {
       const atStart = idx === 0 && dx > 0;
       const atEnd = idx === imageIds.length - 1 && dx < 0;
-      // Native iOS rubber-band damping at gallery ends
-      dragX = (atStart || atEnd) ? dx * 0.28 : dx;
+      // Progressive rubber-band (stronger near edge, softer as you pull further)
+      if (atStart || atEnd) {
+        const abs = Math.abs(dx);
+        const damped = abs < 80 ? dx * 0.35 : Math.sign(dx) * (28 + Math.pow(abs - 80, 0.82) * 0.22);
+        dragX = damped;
+      } else {
+        dragX = dx;
+      }
       setTrackX(dragX, 0);
     } else if (mode === 'dismiss') {
       dragY = Math.max(0, dy);
+      const progress = Math.min(1, dragY / 280);
       const box = getCurrBox();
       if (box) {
         box.style.transition = 'none';
-        box.style.transform = `translate3d(0, ${dragY}px, 0) scale(${1 - Math.min(dragY / 1300, 0.22)})`;
+        // Scale + slight rounded "pull away" feel
+        box.style.transform = `translate3d(0, ${dragY}px, 0) scale(${1 - progress * 0.12})`;
+        box.style.borderRadius = `${progress * 18}px`;
       }
-      stage.style.setProperty('--dim', String(Math.max(0.25, 1 - dragY / 460)));
+      stage.style.setProperty('--dim', String(Math.max(0.18, 1 - dragY / 380)));
     }
   };
 
@@ -886,23 +929,37 @@ function renderImage(body, initialBlob, my) {
     if (e.type !== 'pointercancel') {
       if (mode === 'swipe') {
         const stride = getStride();
-        const goNext = idx < imageIds.length - 1 && (dragX < -stride * 0.22 || (vx < -0.32 && dragX < -22));
-        const goPrev = idx > 0 && (dragX > stride * 0.22 || (vx > 0.32 && dragX > 22));
+        // Easier commit: shorter distance OR modest flick velocity
+        const goNext = idx < imageIds.length - 1 && (dragX < -stride * 0.18 || (vx < -0.28 && dragX < -14));
+        const goPrev = idx > 0 && (dragX > stride * 0.18 || (vx > 0.28 && dragX > 14));
         if (goNext) {
           animateToStep(1, vx);
         } else if (goPrev) {
           animateToStep(-1, vx);
         } else {
-          setTrackX(0, 260);
+          setTrackX(0, 280);
         }
       } else if (mode === 'dismiss') {
-        if (dragY > 105 || (vy > 0.48 && dragY > 40)) closeViewer();
-        else resetZoom(true);
+        if (dragY > 90 || (vy > 0.42 && dragY > 28)) {
+          // Animate dim out briefly before close
+          stage.style.setProperty('--dim', '0');
+          const box = getCurrBox();
+          if (box) {
+            box.style.transition = 'transform 220ms cubic-bezier(0.25, 0.9, 0.2, 1), opacity 200ms ease';
+            box.style.transform = `translate3d(0, ${Math.max(dragY, 160)}px, 0) scale(0.88)`;
+            box.style.opacity = '0';
+          }
+          setTimeout(() => closeViewer(), 180);
+        } else {
+          const box = getCurrBox();
+          if (box) box.style.borderRadius = '';
+          resetZoom(true);
+        }
       } else if (!moved) {
         handleTap(e);
       }
     } else if (mode === 'swipe') {
-      setTrackX(0, 220);
+      setTrackX(0, 240);
     } else if (mode === 'dismiss') {
       resetZoom(true);
     }

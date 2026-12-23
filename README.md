@@ -23,6 +23,7 @@ Website: **`https://fileshelper.github.io`**
 - **Mở tệp thành trang riêng (v1.2)**: Ảnh toàn màn hình (chụm/chạm đúp để phóng to, vuốt ngang để chuyển ảnh, vuốt xuống để đóng), trang video kiểu YouTube có danh sách "Tiếp theo", PDF cuộn nhiều trang, văn bản xem/sửa tại chỗ. Nút Back của hệ thống hoạt động bình thường.
 - **Chế độ tối (Dark Mode) (v1.4)**: Hỗ trợ Sáng / Tối / Theo hệ thống. Tự động theo `prefers-color-scheme`, chuyển đổi tức thì trong **Quản lý → Giao diện**. Theme-color & status bar iOS đồng bộ.
 - **Micro-interactions mượt hơn (v1.4)**: Hiệu ứng xuất hiện staggered cho thẻ tệp, skeleton shimmer khi đang tạo thumbnail, focus ring rõ ràng hơn, haptic nhẹ khi đổi cài đặt, action sheet hiển thị dấu ✓ cho lựa chọn hiện tại.
+- **Mở / Vuốt / Đóng mượt hơn (v1.4.1)**: Viewer ảnh fade+scale kiểu Photos, vuốt ngang commit nhạy hơn + rubber-band ở mép, flick theo vận tốc, vuốt xuống đóng có scale/radius, animation đóng trang, chuyển thư mục có content-enter nhẹ.
 
 ## Cấu trúc dự án
 

@@ -372,6 +372,7 @@ function navigateTo(tab, folderId = state.currentFolderId, { replace = false } =
   Hist.patchCurrent({ fhRoute: true, scrollY: window.scrollY });
 
   const folderChanged = (state.currentFolderId ?? null) !== nextFolder;
+  const tabChanged = state.tab !== tab;
   state.tab = tab;
   state.currentFolderId = nextFolder;
   resetTransientUi({ clearSearch: folderChanged });
@@ -382,6 +383,15 @@ function navigateTo(tab, folderId = state.currentFolderId, { replace = false } =
 
   render();
   window.scrollTo({ top: 0, behavior: 'instant' });
+  // Subtle content enter when changing folder or tab (feels like a native push)
+  if (folderChanged || tabChanged) {
+    const main = document.getElementById('main-content');
+    if (main) {
+      main.classList.remove('content-enter');
+      void main.offsetWidth;
+      main.classList.add('content-enter');
+    }
+  }
 }
 
 /** Rewrite the current entry to match state (after flows that change it directly). */
@@ -402,6 +412,12 @@ function handleRoutePop(event) {
   render();
   const y = Number(event.state?.scrollY) || 0;
   window.scrollTo({ top: y, behavior: 'instant' });
+  const main = document.getElementById('main-content');
+  if (main) {
+    main.classList.remove('content-enter');
+    void main.offsetWidth;
+    main.classList.add('content-enter');
+  }
 }
 
 function applyInitialRoute() {
@@ -1535,7 +1551,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.4
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.4.1
       </div>
     </div>
   `;

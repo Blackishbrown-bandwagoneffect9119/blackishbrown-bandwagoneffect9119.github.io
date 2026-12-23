@@ -2320,12 +2320,60 @@ html.viewer-open body {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
-  animation: viewerIn 240ms var(--ease-ios);
+  will-change: transform, opacity;
+  animation: viewerIn 300ms cubic-bezier(0.25, 0.9, 0.2, 1) both;
+}
+
+.viewer-page.viewer-in {
+  animation: viewerIn 300ms cubic-bezier(0.25, 0.9, 0.2, 1) both;
+}
+
+.viewer-page.viewer-out {
+  animation: viewerOut 240ms cubic-bezier(0.4, 0, 0.2, 1) both;
+  pointer-events: none;
+}
+
+/* Image viewer: fade + subtle scale (Photos-like), not a side slide */
+.viewer-page.kind-image {
+  background: #000;
+  animation: viewerImageIn 280ms cubic-bezier(0.25, 0.9, 0.2, 1) both;
+}
+.viewer-page.kind-image.viewer-in {
+  animation: viewerImageIn 280ms cubic-bezier(0.25, 0.9, 0.2, 1) both;
+}
+.viewer-page.kind-image.viewer-out {
+  animation: viewerImageOut 220ms cubic-bezier(0.4, 0, 0.2, 1) both;
 }
 
 @keyframes viewerIn {
-  from { opacity: 0; transform: translateX(28px); }
-  to   { opacity: 1; transform: none; }
+  from { opacity: 0; transform: translate3d(18px, 0, 0); }
+  to   { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes viewerOut {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to   { opacity: 0; transform: translate3d(12px, 0, 0); }
+}
+
+@keyframes viewerImageIn {
+  from { opacity: 0; transform: scale(1.04); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+@keyframes viewerImageOut {
+  from { opacity: 1; transform: scale(1); }
+  to   { opacity: 0; transform: scale(0.96); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .viewer-page,
+  .viewer-page.viewer-in,
+  .viewer-page.viewer-out,
+  .viewer-page.kind-image,
+  .viewer-page.kind-image.viewer-in,
+  .viewer-page.kind-image.viewer-out {
+    animation: none !important;
+  }
 }
 
 .viewer-bar {
@@ -4126,3 +4174,52 @@ html {
   }
 }
 
+
+/* ==========================================================================
+   v1.4.1 — Smoother open / swipe / navigate
+   ========================================================================== */
+
+/* Folder / tab content enter (native-ish push feel) */
+@keyframes contentEnter {
+  from {
+    opacity: 0.55;
+    transform: translate3d(10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.main-content.content-enter {
+  animation: contentEnter 240ms cubic-bezier(0.25, 0.9, 0.2, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .main-content.content-enter {
+    animation: none !important;
+  }
+}
+
+/* Image full-res fade-in a bit softer */
+.img-stage .img-full {
+  transition: opacity 160ms ease;
+}
+
+/* Keep GPU layers warm during interactive drag */
+.img-track,
+.img-slide,
+.img-zoom-box {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+/* Smoother sheet open (open/close already uses classes) */
+.sheet-backdrop.open .sheet-panel {
+  transition: transform 320ms cubic-bezier(0.25, 0.9, 0.2, 1);
+}
+
+/* Selection bar / floating UI slightly snappier */
+.selection-bar {
+  transition: transform 280ms cubic-bezier(0.25, 0.9, 0.2, 1), opacity 200ms ease;
+}
