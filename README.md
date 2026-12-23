@@ -2,7 +2,7 @@
 
 Website: **`https://fileshelper.github.io`**
 
-Ứng dụng web tiến bộ (**PWA**) giao diện sáng chuyên nghiệp, tối ưu riêng cho **iOS / iPhone Safari** nhằm khắc phục các hạn chế của ứng dụng *Tệp (Files)* mặc định trên iPhone.
+Ứng dụng web tiến bộ (**PWA**) giao diện chuyên nghiệp (sáng & tối), tối ưu riêng cho **iOS / iPhone Safari** nhằm khắc phục các hạn chế của ứng dụng *Tệp (Files)* mặc định trên iPhone.
 
 ## Tính năng nổi bật
 
@@ -21,6 +21,8 @@ Website: **`https://fileshelper.github.io`**
 - **Nhập thư mục lớn có báo cáo (v1.3)**: Thanh tiến trình, giữ màn hình sáng khi nhập, thử lại khi bộ nhớ trình duyệt bị gián đoạn, kéo thả cả thư mục (kể cả thư mục trống) trên máy tính, và bảng kết quả liệt kê từng tệp lỗi kèm lý do.
 - **Back / Forward như ứng dụng gốc (v1.3)**: Mỗi lần vào thư mục, đổi tab hay mở tệp là một mục lịch sử, nên nút Back của trình duyệt, cử chỉ vuốt của Safari và Android đều dùng được, kèm khôi phục vị trí cuộn. Khi mở từ Màn hình chính iOS (không có cử chỉ hệ thống), vuốt từ mép trái để quay lại, mép phải để tiến tới.
 - **Mở tệp thành trang riêng (v1.2)**: Ảnh toàn màn hình (chụm/chạm đúp để phóng to, vuốt ngang để chuyển ảnh, vuốt xuống để đóng), trang video kiểu YouTube có danh sách "Tiếp theo", PDF cuộn nhiều trang, văn bản xem/sửa tại chỗ. Nút Back của hệ thống hoạt động bình thường.
+- **Chế độ tối (Dark Mode) (v1.4)**: Hỗ trợ Sáng / Tối / Theo hệ thống. Tự động theo `prefers-color-scheme`, chuyển đổi tức thì trong **Quản lý → Giao diện**. Theme-color & status bar iOS đồng bộ.
+- **Micro-interactions mượt hơn (v1.4)**: Hiệu ứng xuất hiện staggered cho thẻ tệp, skeleton shimmer khi đang tạo thumbnail, focus ring rõ ràng hơn, haptic nhẹ khi đổi cài đặt, action sheet hiển thị dấu ✓ cho lựa chọn hiện tại.
 
 ## Cấu trúc dự án
 

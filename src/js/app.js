@@ -53,6 +53,10 @@ const state = {
     }
   })(),
   sortBy: localStorage.getItem('fh_sort') || 'date',
+  theme: (() => {
+    const saved = localStorage.getItem('fh_theme');
+    return ['system', 'light', 'dark'].includes(saved) ? saved : 'system';
+  })(),
   selectMode: false,
   selectedIds: new Set(),
   allItems: [],
@@ -61,6 +65,57 @@ const state = {
   stats: null,
   installDismissed: localStorage.getItem('fh_install_dismissed') === '1',
 };
+
+// ==========================================================================
+// Theme (Light / Dark / System)
+// ==========================================================================
+
+function getResolvedTheme() {
+  if (state.theme === 'light') return 'light';
+  if (state.theme === 'dark') return 'dark';
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function applyTheme() {
+  const resolved = getResolvedTheme();
+  if (state.theme === 'system') {
+    document.documentElement.removeAttribute('data-theme');
+  } else {
+    document.documentElement.setAttribute('data-theme', state.theme);
+  }
+  const meta = document.getElementById('meta-theme-color');
+  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#0B0F14' : '#F3F5F9');
+  const status = document.getElementById('meta-status-bar');
+  if (status) status.setAttribute('content', resolved === 'dark' ? 'black-translucent' : 'default');
+  // Also update viewer theme-color if open
+  const viewerMeta = document.querySelector('meta[name="theme-color"]');
+  if (viewerMeta && viewerMeta !== meta) {
+    // leave viewer alone when immersive
+  }
+}
+
+function setTheme(next) {
+  if (!['system', 'light', 'dark'].includes(next)) return;
+  state.theme = next;
+  localStorage.setItem('fh_theme', next);
+  applyTheme();
+  haptic(8);
+  render();
+}
+
+function themeLabel() {
+  if (state.theme === 'light') return t('themeLight');
+  if (state.theme === 'dark') return t('themeDark');
+  return t('themeSystem');
+}
+
+/** Light haptic feedback when supported (iOS Safari supports limited patterns). */
+function haptic(ms = 10) {
+  try {
+    if (navigator.vibrate) navigator.vibrate(ms);
+  } catch (_) {}
+}
+
 
 function isIosSafariNotStandalone() {
   const ua = navigator.userAgent || '';
@@ -850,6 +905,7 @@ function renderGrid(items, isGrid2) {
                 </button>
               `}
               <div class="thumb-slot" ${thumbSlotAttrs(item, kind, thumb)}>
+                ${!thumb && (cat === 'image' || cat === 'video' || cat === 'pdf') ? '<div class="thumb-skeleton" aria-hidden="true"></div>' : ''}
                 ${renderThumbInner(item, cat, thumb, kind)}
               </div>
             </div>
@@ -1428,6 +1484,20 @@ function renderManageTab(container) {
         </div>
       </button>
 
+      <button type="button" class="setting-row" id="set-theme">
+        <div class="setting-left">
+          <div class="setting-icon" style="background:rgba(88,86,214,0.14);color:#5856D6;">${Icons.sparkles ? Icons.sparkles(17) : '◐'}</div>
+          <div>
+            <div class="setting-title">${escapeHtml(t('themeLabel'))}</div>
+            <div class="setting-sub">${escapeHtml(t('themeSub'))}</div>
+          </div>
+        </div>
+        <div class="setting-right">
+          <span>${escapeHtml(themeLabel())}</span>
+          ${Icons.chevronRight(15)}
+        </div>
+      </button>
+
       <button type="button" class="setting-row" id="set-install">
         <div class="setting-left">
           <div class="setting-icon" style="background:rgba(36,180,126,0.13);color:#059669;">${Icons.phone(17)}</div>
@@ -1465,7 +1535,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.3
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.4
       </div>
     </div>
   `;
@@ -1504,7 +1574,15 @@ function renderManageTab(container) {
 
   container.querySelector('#set-lang').addEventListener('click', () => {
     setLang(getLang() === 'vi' ? 'en' : 'vi');
+    haptic(8);
     render();
+  });
+  container.querySelector('#set-theme')?.addEventListener('click', () => {
+    openActionSheet(t('themeLabel'), [[
+      { label: t('themeSystem'), selected: state.theme === 'system', onClick: () => setTheme('system') },
+      { label: t('themeLight'), selected: state.theme === 'light', onClick: () => setTheme('light') },
+      { label: t('themeDark'), selected: state.theme === 'dark', onClick: () => setTheme('dark') },
+    ]]);
   });
   container.querySelector('#set-lock').addEventListener('click', () => Lock.openSecuritySheet(() => render()));
   container.querySelector('#set-install').addEventListener('click', openInstallGuideSheet);
@@ -2423,6 +2501,13 @@ function setupViewer() {
 
 async function boot() {
   document.documentElement.lang = getLang();
+  applyTheme();
+  // React to system theme changes when user chose "System"
+  try {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (state.theme === 'system') applyTheme();
+    });
+  } catch (_) {}
   // Show the lock screen before any file name is rendered
   Lock.initLock({ onUnlock: () => render() });
   await Storage.initStorage();

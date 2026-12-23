@@ -97,9 +97,10 @@ export function openActionSheet(title, groups) {
     .map((group, gi) => `
       <div class="action-group">
         ${group.map((item, ii) => `
-          <button type="button" class="action-item ${item.danger ? 'danger' : ''}" data-g="${gi}" data-i="${ii}">
+          <button type="button" class="action-item ${item.danger ? 'danger' : ''} ${item.selected ? 'selected' : ''}" data-g="${gi}" data-i="${ii}">
             ${item.icon || ''}
             <span>${escapeHtml(item.label)}</span>
+            ${item.selected ? '<span class="action-check" aria-hidden="true">✓</span>' : ''}
           </button>
         `).join('')}
       </div>
