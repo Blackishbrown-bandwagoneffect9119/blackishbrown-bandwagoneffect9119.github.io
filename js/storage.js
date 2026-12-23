@@ -13,6 +13,7 @@ const STORE_BLOBS = 'blobs';
 const STORE_THUMBS = 'thumbnails';
 
 let dbPromise = null;
+let dbInstance = null;
 let opfsDirPromise = null;
 
 function uid() {
@@ -22,7 +23,28 @@ function uid() {
   return 'fh_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
 }
 
-async function openDB() {
+function resetDB() {
+  dbPromise = null;
+  dbInstance = null;
+}
+
+function isClosingError(err) {
+  if (!err) return false;
+  const name = err.name || '';
+  const msg = String(err.message || err).toLowerCase();
+  return (
+    name === 'InvalidStateError' ||
+    name === 'AbortError' ||
+    msg.includes('closing') ||
+    msg.includes('closed') ||
+    msg.includes('connection')
+  );
+}
+
+async function openDB(forceFresh = false) {
+  if (forceFresh) {
+    resetDB();
+  }
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -41,11 +63,87 @@ async function openDB() {
           db.createObjectStore(STORE_THUMBS, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        dbInstance = db;
+        db.onclose = () => {
+          if (dbInstance === db) resetDB();
+        };
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          if (dbInstance === db) resetDB();
+        };
+        db.onabort = () => {
+          if (dbInstance === db) resetDB();
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        resetDB();
+        reject(req.error);
+      };
+      req.onblocked = () => {
+        resetDB();
+      };
     });
   }
   return dbPromise;
+}
+
+async function runTx(storeName, mode, operation) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const db = await openDB(attempt > 0);
+      return await new Promise((resolve, reject) => {
+        let tx;
+        try {
+          tx = db.transaction(storeName, mode);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        const store = tx.objectStore(storeName);
+        let reqResult;
+        let hasResult = false;
+        let req;
+        try {
+          req = operation(store, tx);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        if (req && typeof req === 'object') {
+          req.onsuccess = () => {
+            reqResult = req.result;
+            hasResult = true;
+          };
+          req.onerror = () => reject(req.error || new Error('IDB request failed'));
+        }
+        tx.oncomplete = () => resolve(hasResult ? reqResult : undefined);
+        tx.onerror = () => reject(tx.error || new Error('IDB transaction failed'));
+        tx.onabort = () => reject(tx.error || new DOMException('Transaction aborted', 'AbortError'));
+      });
+    } catch (err) {
+      lastErr = err;
+      if (isClosingError(err) && attempt < 3) {
+        resetDB();
+        await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      // iOS Safari often closes IDB connections when returning from native pickers or background
+      resetDB();
+    }
+  });
 }
 
 async function getOpfsDir() {
@@ -65,24 +163,13 @@ async function getOpfsDir() {
   return opfsDirPromise;
 }
 
-function idbReq(request) {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
 async function putItem(item) {
-  const db = await openDB();
-  const tx = db.transaction(STORE_ITEMS, 'readwrite');
-  await idbReq(tx.objectStore(STORE_ITEMS).put(item));
+  await runTx(STORE_ITEMS, 'readwrite', (store) => store.put(item));
   return item;
 }
 
 async function removeItemMeta(id) {
-  const db = await openDB();
-  const tx = db.transaction(STORE_ITEMS, 'readwrite');
-  await idbReq(tx.objectStore(STORE_ITEMS).delete(id));
+  await runTx(STORE_ITEMS, 'readwrite', (store) => store.delete(id));
 }
 
 async function writeBlob(id, blob) {
@@ -103,9 +190,7 @@ async function writeBlob(id, blob) {
       try { await opfs.removeEntry(id); } catch {}
     }
   }
-  const db = await openDB();
-  const tx = db.transaction(STORE_BLOBS, 'readwrite');
-  await idbReq(tx.objectStore(STORE_BLOBS).put({ id, blob }));
+  await runTx(STORE_BLOBS, 'readwrite', (store) => store.put({ id, blob }));
   return 'idb';
 }
 
@@ -123,9 +208,7 @@ async function readBlob(item) {
       }
     }
   }
-  const db = await openDB();
-  const tx = db.transaction(STORE_BLOBS, 'readonly');
-  const rec = await idbReq(tx.objectStore(STORE_BLOBS).get(item.id));
+  const rec = await runTx(STORE_BLOBS, 'readonly', (store) => store.get(item.id));
   if (!rec || !rec.blob) return null;
   return rec.blob;
 }
@@ -139,41 +222,36 @@ async function deleteBlob(item) {
     }
   }
   try {
-    const db = await openDB();
-    const tx = db.transaction(STORE_BLOBS, 'readwrite');
-    await idbReq(tx.objectStore(STORE_BLOBS).delete(item.id));
+    await runTx(STORE_BLOBS, 'readwrite', (store) => store.delete(item.id));
   } catch {}
   try {
-    const db = await openDB();
-    const tx = db.transaction(STORE_THUMBS, 'readwrite');
-    await idbReq(tx.objectStore(STORE_THUMBS).delete(item.id));
+    await runTx(STORE_THUMBS, 'readwrite', (store) => store.delete(item.id));
   } catch {}
 }
 
 export async function getThumbnailCache(id) {
-  const db = await openDB();
-  const tx = db.transaction(STORE_THUMBS, 'readonly');
-  return idbReq(tx.objectStore(STORE_THUMBS).get(id));
+  return runTx(STORE_THUMBS, 'readonly', (store) => store.get(id));
 }
 
 export async function putThumbnailCache(record) {
-  const db = await openDB();
-  const tx = db.transaction(STORE_THUMBS, 'readwrite');
-  await idbReq(tx.objectStore(STORE_THUMBS).put(record));
+  await runTx(STORE_THUMBS, 'readwrite', (store) => store.put(record));
 }
 
 export async function deleteThumbnailCache(id) {
   try {
-    const db = await openDB();
-    const tx = db.transaction(STORE_THUMBS, 'readwrite');
-    await idbReq(tx.objectStore(STORE_THUMBS).delete(id));
+    await runTx(STORE_THUMBS, 'readwrite', (store) => store.delete(id));
   } catch {}
 }
 
 export async function computeSha256(blobOrBytes) {
-  const buf = blobOrBytes instanceof Uint8Array
-    ? blobOrBytes.buffer.slice(blobOrBytes.byteOffset, blobOrBytes.byteOffset + blobOrBytes.byteLength)
-    : await blobOrBytes.arrayBuffer();
+  let buf;
+  if (blobOrBytes instanceof ArrayBuffer) {
+    buf = blobOrBytes;
+  } else if (blobOrBytes instanceof Uint8Array) {
+    buf = blobOrBytes.buffer.slice(blobOrBytes.byteOffset, blobOrBytes.byteOffset + blobOrBytes.byteLength);
+  } else {
+    buf = await blobOrBytes.arrayBuffer();
+  }
 
   if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
     try {
@@ -200,16 +278,12 @@ export async function initStorage() {
 }
 
 export async function getAllItems() {
-  const db = await openDB();
-  const tx = db.transaction(STORE_ITEMS, 'readonly');
-  return idbReq(tx.objectStore(STORE_ITEMS).getAll());
+  return (await runTx(STORE_ITEMS, 'readonly', (store) => store.getAll())) || [];
 }
 
 export async function getItem(id) {
   if (!id) return null;
-  const db = await openDB();
-  const tx = db.transaction(STORE_ITEMS, 'readonly');
-  return idbReq(tx.objectStore(STORE_ITEMS).get(id));
+  return runTx(STORE_ITEMS, 'readonly', (store) => store.get(id));
 }
 
 export async function getBlob(itemOrId) {
@@ -273,15 +347,19 @@ export async function createFolder(name, parentId = null) {
   return putItem(folder);
 }
 
-export async function saveFileBlob({ name, blob, parentId = null, mimeType = '' }) {
-  const safeName = await resolveUniqueName(parentId, String(name || 'untitled').trim() || 'untitled');
+export async function saveFileBlob({ name, blob, parentId = null, mimeType = '', resolvedName = null }) {
+  const safeName = resolvedName || await resolveUniqueName(parentId, String(name || 'untitled').trim() || 'untitled');
   const id = uid();
   const type = mimeType || blob.type || guessMime(safeName);
-  const typedBlob = blob.type === type ? blob : new Blob([blob], { type });
-  const [storageKind, sha256] = await Promise.all([
-    writeBlob(id, typedBlob),
-    computeSha256(typedBlob),
-  ]);
+
+  // Materialize File/Blob into a clean in-memory ArrayBuffer once.
+  // Prevents iOS Safari IDB crashes caused by storing live security-scoped File handles
+  // from <input webkitdirectory>, and avoids reading file bytes twice!
+  const buf = await blob.arrayBuffer();
+  const cleanBlob = new Blob([buf], { type });
+
+  const sha256 = await computeSha256(buf);
+  const storageKind = await writeBlob(id, cleanBlob);
   const now = Date.now();
   const item = {
     id,
@@ -289,7 +367,7 @@ export async function saveFileBlob({ name, blob, parentId = null, mimeType = '' 
     parentId: parentId ?? null,
     type: 'file',
     mimeType: type,
-    size: typedBlob.size,
+    size: cleanBlob.size,
     createdAt: now,
     updatedAt: now,
     starred: false,
@@ -311,14 +389,14 @@ export async function createTextFile(name, textContent = '', parentId = null) {
 export async function updateFileContent(id, newBlobOrText) {
   const item = await getItem(id);
   if (!item || item.type !== 'file') throw new Error('File not found');
-  const blob = typeof newBlobOrText === 'string'
+  const rawBlob = typeof newBlobOrText === 'string'
     ? new Blob([newBlobOrText], { type: item.mimeType || 'text/plain;charset=utf-8' })
     : newBlobOrText;
-  const [storageKind, sha256] = await Promise.all([
-    writeBlob(item.id, blob),
-    computeSha256(blob),
-  ]);
-  item.size = blob.size;
+  const buf = await rawBlob.arrayBuffer();
+  const cleanBlob = new Blob([buf], { type: rawBlob.type || item.mimeType || 'application/octet-stream' });
+  const sha256 = await computeSha256(buf);
+  const storageKind = await writeBlob(item.id, cleanBlob);
+  item.size = cleanBlob.size;
   item.sha256 = sha256;
   item.storageKind = storageKind;
   item.updatedAt = Date.now();
@@ -327,56 +405,109 @@ export async function updateFileContent(id, newBlobOrText) {
 
 /**
  * Import FileList or Array of File objects.
- * Automatically recreates nested folders when webkitRelativePath is present!
+ * Automatically recreates nested folders when webkitRelativePath is present,
+ * using an in-memory folder & sibling index for fast, crash-free iOS uploads!
  */
 export async function importFiles(fileList, baseParentId = null) {
   const files = Array.from(fileList || []);
-  const folderCache = new Map(); // "parentId/seg" -> folderId
-  const imported = [];
+  if (files.length === 0) return [];
+
+  // Reopen fresh IDB connection right after returning from native iOS file/folder picker
+  await openDB(true);
+
+  const all = await getAllItems();
+  const folderCache = new Map();       // "parentId::lowername" -> folderId
+  const namesByParent = new Map();     // parentKey -> Set(lowername)
+
+  const parentKey = (pid) => pid ?? '__root__';
+  const getSiblingSet = (pid) => {
+    const k = parentKey(pid);
+    if (!namesByParent.has(k)) namesByParent.set(k, new Set());
+    return namesByParent.get(k);
+  };
+
+  for (const it of all) {
+    if (it.trashed) continue;
+    getSiblingSet(it.parentId).add(it.name.toLowerCase());
+    if (it.type === 'folder') {
+      folderCache.set(`${parentKey(it.parentId)}::${it.name.toLowerCase()}`, it.id);
+    }
+  }
+
+  function pickUniqueNameInMem(pid, desired) {
+    const trimmed = String(desired || 'untitled').trim() || 'untitled';
+    const set = getSiblingSet(pid);
+    if (!set.has(trimmed.toLowerCase())) {
+      set.add(trimmed.toLowerCase());
+      return trimmed;
+    }
+    const { base, ext } = splitFilename(trimmed);
+    let n = 2;
+    while (set.has(`${base} (${n})${ext}`.toLowerCase())) n++;
+    const candidate = `${base} (${n})${ext}`;
+    set.add(candidate.toLowerCase());
+    return candidate;
+  }
 
   async function ensureFolderPath(parts, startParentId) {
     let curParent = startParentId;
-    const all = await getAllItems();
     for (const seg of parts) {
       const clean = seg.trim();
       if (!clean) continue;
-      const cacheKey = `${curParent || 'root'}::${clean.toLowerCase()}`;
+      const cacheKey = `${parentKey(curParent)}::${clean.toLowerCase()}`;
       if (folderCache.has(cacheKey)) {
         curParent = folderCache.get(cacheKey);
         continue;
       }
-      const existing = all.find(
-        (it) => !it.trashed && it.type === 'folder' && (it.parentId ?? null) === (curParent ?? null) && it.name.toLowerCase() === clean.toLowerCase()
-      );
-      if (existing) {
-        folderCache.set(cacheKey, existing.id);
-        curParent = existing.id;
-      } else {
-        const created = await createFolder(clean, curParent);
-        all.push(created);
-        folderCache.set(cacheKey, created.id);
-        curParent = created.id;
-      }
+      const uniqueName = pickUniqueNameInMem(curParent, clean);
+      const now = Date.now();
+      const folder = {
+        id: uid(),
+        name: uniqueName,
+        parentId: curParent ?? null,
+        type: 'folder',
+        mimeType: '',
+        size: 0,
+        createdAt: now,
+        updatedAt: now,
+        starred: false,
+        tags: [],
+        trashed: false,
+        trashedAt: null,
+        sha256: '',
+        storageKind: 'none',
+      };
+      await putItem(folder);
+      folderCache.set(cacheKey, folder.id);
+      curParent = folder.id;
     }
     return curParent;
   }
 
+  const imported = [];
   for (const file of files) {
-    let targetParent = baseParentId ?? null;
-    if (file.webkitRelativePath && file.webkitRelativePath.includes('/')) {
-      const parts = file.webkitRelativePath.split('/').filter(Boolean);
-      parts.pop(); // remove filename
-      if (parts.length > 0) {
-        targetParent = await ensureFolderPath(parts, baseParentId ?? null);
+    try {
+      let targetParent = baseParentId ?? null;
+      if (file.webkitRelativePath && file.webkitRelativePath.includes('/')) {
+        const parts = file.webkitRelativePath.split('/').filter(Boolean);
+        parts.pop(); // remove filename
+        if (parts.length > 0) {
+          targetParent = await ensureFolderPath(parts, baseParentId ?? null);
+        }
       }
+      const uniqueFileName = pickUniqueNameInMem(targetParent, file.name);
+      const saved = await saveFileBlob({
+        name: uniqueFileName,
+        resolvedName: uniqueFileName,
+        blob: file,
+        parentId: targetParent,
+        mimeType: file.type || guessMime(file.name),
+      });
+      imported.push(saved);
+    } catch (err) {
+      // If a single unreadable entry fails, keep importing the rest of the folder
+      console.warn('Skipped unreadable file during import:', file?.name, err);
     }
-    const saved = await saveFileBlob({
-      name: file.name,
-      blob: file,
-      parentId: targetParent,
-      mimeType: file.type || guessMime(file.name),
-    });
-    imported.push(saved);
   }
   return imported;
 }

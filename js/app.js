@@ -2043,9 +2043,16 @@ function setupInputsAndDrop() {
   const handlePicked = async (e) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    if (files.length > 3) {
+      showToast(getLang() === 'vi' ? `Đang nhập ${files.length} tệp...` : `Importing ${files.length} files...`, 'default', 2200);
+    }
     try {
       const saved = await Storage.importFiles(files, state.currentFolderId);
-      showToast(t('toastImported', saved.length), 'success');
+      if (saved.length > 0) {
+        showToast(t('toastImported', saved.length), 'success');
+      } else {
+        showToast(getLang() === 'vi' ? 'Không thể đọc tệp từ thư mục này' : 'Could not read files from this folder', 'error');
+      }
       state.tab = 'files';
       await refreshData();
     } catch (err) {
