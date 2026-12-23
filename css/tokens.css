@@ -1,0 +1,88 @@
+/* ==========================================================================
+   FilesHelper — Apple HIG Inspired Light Design System Tokens
+   Optimized for iPhone / iOS Safari Standalone PWA
+   ========================================================================== */
+
+:root {
+  /* Surfaces */
+  --bg-canvas: #F3F5F9;
+  --bg-surface: #FFFFFF;
+  --bg-surface-secondary: #F8FAFC;
+  --bg-fill: rgba(118, 128, 148, 0.10);
+  --bg-fill-strong: rgba(118, 128, 148, 0.17);
+  --bg-glass: rgba(248, 250, 253, 0.82);
+  --bg-glass-solid: rgba(255, 255, 255, 0.88);
+  --bg-overlay: rgba(15, 23, 42, 0.36);
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Text Colors */
+  --text-primary: #0F172A;
+  --text-secondary: #5B667A;
+  --text-tertiary: #8B95A7;
+  --text-inverse: #FFFFFF;
+
+  /* Borders & Hairlines */
+  --border-subtle: rgba(15, 23, 42, 0.075);
+  --border-strong: rgba(15, 23, 42, 0.13);
+  --divider: rgba(15, 23, 42, 0.08);
+
+  /* Brand & Semantic Palette */
+  --accent: #007AFF;
+  --accent-hover: #0062CC;
+  --accent-soft: rgba(0, 122, 255, 0.11);
+  --accent-soft-hover: rgba(0, 122, 255, 0.18);
+
+  --color-blue: #007AFF;
+  --color-indigo: #5856D6;
+  --color-purple: #AF52DE;
+  --color-pink: #FF2D55;
+  --color-red: #FF3B30;
+  --color-orange: #FF9500;
+  --color-yellow: #F5B800;
+  --color-green: #24B47E;
+  --color-teal: #0EA5E9;
+  --color-gray: #8E8E93;
+
+  --danger: #FF3B30;
+  --danger-soft: rgba(255, 59, 48, 0.10);
+  --success: #16A34A;
+  --success-soft: rgba(22, 163, 74, 0.11);
+  --warning: #EA8A00;
+  --warning-soft: rgba(245, 158, 11, 0.12);
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.09), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.16), 0 4px 14px rgba(15, 23, 42, 0.06);
+  --shadow-float: 0 10px 30px rgba(0, 82, 204, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
+
+  /* Radii */
+  --radius-xs: 8px;
+  --radius-sm: 11px;
+  --radius-md: 15px;
+  --radius-lg: 20px;
+  --radius-xl: 26px;
+  --radius-pill: 9999px;
+
+  /* Safe Areas & Layout Dimensions */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+
+  --header-height: 54px;
+  --tabbar-height: 58px;
+  --app-max-width: 920px;
+
+  /* Motion */
+  --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 150ms;
+  --dur-med: 260ms;
+  --dur-slow: 360ms;
+}

@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>FilesHelper — Quản lý tệp chuyên nghiệp cho iPhone</title>
+  <meta name="description" content="Ứng dụng web PWA quản lý tệp chuyên nghiệp dành cho iPhone: đổi tên hàng loạt, xem & giải nén ZIP, sửa Markdown/JSON, tìm tệp trùng lặp SHA-256 và nén ảnh 100% cục bộ." />
+
+  <!-- PWA & iOS Safari Home Screen Optimization -->
+  <link rel="manifest" href="manifest.webmanifest" />
+  <meta name="theme-color" content="#F3F5F9" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="FilesHelper" />
+  <meta name="format-detection" content="telephone=no" />
+
+  <!-- Icons -->
+  <link rel="icon" type="image/svg+xml" href="icons/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/icon-180.png" />
+
+  <!-- Open Graph -->
+  <meta property="og:title" content="FilesHelper — Pro File Manager PWA for iPhone" />
+  <meta property="og:description" content="Batch rename, ZIP inspector, SHA-256 duplicate finder, image optimizer & Markdown/JSON editor — 100% offline on iPhone." />
+  <meta property="og:url" content="https://fileshelper.github.io/" />
+  <meta property="og:type" content="website" />
+
+  <!-- Stylesheets -->
+  <link rel="stylesheet" href="css/tokens.css" />
+  <link rel="stylesheet" href="css/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sticky Translucent iOS Navigation Bar -->
+    <header class="top-nav">
+      <div class="top-nav-inner" id="top-nav-inner"></div>
+    </header>
+
+    <!-- Scrollable Main Workspace -->
+    <main class="main-content" id="main-content"></main>
+
+    <!-- Multi-Select Floating Action Bar -->
+    <div class="selection-bar" id="selection-bar" role="toolbar" aria-label="Bulk actions"></div>
+
+    <!-- Frosted Glass Bottom Tab Bar -->
+    <nav class="bottom-tabs" aria-label="Main navigation">
+      <div class="bottom-tabs-inner" id="bottom-tabs-inner"></div>
+    </nav>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div class="drop-overlay" id="drop-overlay">
+    <div class="drop-overlay-box">
+      <div style="font-size:38px;margin-bottom:8px;">📂</div>
+      <div style="font-size:18px;font-weight:700;color:var(--text-primary);">Thả tệp vào đây để nhập</div>
+      <div style="font-size:13.5px;color:var(--text-secondary);margin-top:4px;">100% cục bộ, không tải lên máy chủ</div>
+    </div>
+  </div>
+
+  <!-- Hidden Native File Pickers for iOS Files, Photos & Folders -->
+  <input type="file" id="input-files" class="sr-only" multiple />
+  <input type="file" id="input-media" class="sr-only" accept="image/*,video/*" multiple />
+  <input type="file" id="input-folder" class="sr-only" webkitdirectory directory multiple />
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,782 @@
+// ==========================================================================
+// FilesHelper — Local Private File Storage Engine (IndexedDB + OPFS)
+// 100% On-Device, Offline-First, Safe for iOS Safari & Standalone PWA
+// ==========================================================================
+
+import { getFileCategory, splitFilename } from './i18n.js';
+import { createZipBlob } from './zip.js';
+
+const DB_NAME = 'FilesHelperDB';
+const DB_VERSION = 1;
+const STORE_ITEMS = 'items';
+const STORE_BLOBS = 'blobs';
+
+let dbPromise = null;
+let opfsDirPromise = null;
+
+function uid() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'fh_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+}
+
+async function openDB() {
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(STORE_ITEMS)) {
+          const store = db.createObjectStore(STORE_ITEMS, { keyPath: 'id' });
+          store.createIndex('parentId', 'parentId', { unique: false });
+          store.createIndex('trashed', 'trashed', { unique: false });
+          store.createIndex('updatedAt', 'updatedAt', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_BLOBS)) {
+          db.createObjectStore(STORE_BLOBS, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  return dbPromise;
+}
+
+async function getOpfsDir() {
+  if (opfsDirPromise === null) {
+    opfsDirPromise = (async () => {
+      try {
+        if (navigator.storage && typeof navigator.storage.getDirectory === 'function') {
+          const root = await navigator.storage.getDirectory();
+          return await root.getDirectoryHandle('fh_blobs', { create: true });
+        }
+      } catch {
+        // Fallback silently to IndexedDB blob store (e.g. Private Browsing)
+      }
+      return null;
+    })();
+  }
+  return opfsDirPromise;
+}
+
+function idbReq(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function putItem(item) {
+  const db = await openDB();
+  const tx = db.transaction(STORE_ITEMS, 'readwrite');
+  await idbReq(tx.objectStore(STORE_ITEMS).put(item));
+  return item;
+}
+
+async function removeItemMeta(id) {
+  const db = await openDB();
+  const tx = db.transaction(STORE_ITEMS, 'readwrite');
+  await idbReq(tx.objectStore(STORE_ITEMS).delete(id));
+}
+
+async function writeBlob(id, blob) {
+  // Try OPFS first when createWritable() is supported on the main thread,
+  // otherwise cleanly use IndexedDB blobs store (100% reliable across all iOS Safari versions)
+  const opfs = await getOpfsDir();
+  if (opfs) {
+    try {
+      const fh = await opfs.getFileHandle(id, { create: true });
+      if (typeof fh.createWritable === 'function') {
+        const writable = await fh.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return 'opfs';
+      }
+      await opfs.removeEntry(id).catch(() => {});
+    } catch {
+      try { await opfs.removeEntry(id); } catch {}
+    }
+  }
+  const db = await openDB();
+  const tx = db.transaction(STORE_BLOBS, 'readwrite');
+  await idbReq(tx.objectStore(STORE_BLOBS).put({ id, blob }));
+  return 'idb';
+}
+
+async function readBlob(item) {
+  if (!item || item.type === 'folder') return null;
+  if (item.storageKind === 'opfs') {
+    const opfs = await getOpfsDir();
+    if (opfs) {
+      try {
+        const fh = await opfs.getFileHandle(item.id);
+        const file = await fh.getFile();
+        return new Blob([file], { type: item.mimeType || file.type || 'application/octet-stream' });
+      } catch {
+        // Check IDB fallback just in case
+      }
+    }
+  }
+  const db = await openDB();
+  const tx = db.transaction(STORE_BLOBS, 'readonly');
+  const rec = await idbReq(tx.objectStore(STORE_BLOBS).get(item.id));
+  if (!rec || !rec.blob) return null;
+  return rec.blob;
+}
+
+async function deleteBlob(item) {
+  if (!item || item.type === 'folder') return;
+  if (item.storageKind === 'opfs') {
+    const opfs = await getOpfsDir();
+    if (opfs) {
+      try { await opfs.removeEntry(item.id); } catch {}
+    }
+  }
+  try {
+    const db = await openDB();
+    const tx = db.transaction(STORE_BLOBS, 'readwrite');
+    await idbReq(tx.objectStore(STORE_BLOBS).delete(item.id));
+  } catch {}
+}
+
+export async function computeSha256(blobOrBytes) {
+  const buf = blobOrBytes instanceof Uint8Array
+    ? blobOrBytes.buffer.slice(blobOrBytes.byteOffset, blobOrBytes.byteOffset + blobOrBytes.byteLength)
+    : await blobOrBytes.arrayBuffer();
+
+  if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    } catch {
+      // Fallback below
+    }
+  }
+  // Lightweight FNV-1a 64-bit style fallback for insecure HTTP test environments
+  const bytes = new Uint8Array(buf);
+  let h1 = 0x811c9dc5 >>> 0;
+  let h2 = 0x01000193 >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    h1 = Math.imul(h1 ^ bytes[i], 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ bytes[bytes.length - 1 - i], 0x85ebca6b) >>> 0;
+  }
+  return `fnv-${bytes.length.toString(16)}-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+export async function initStorage() {
+  await openDB();
+  await getOpfsDir();
+}
+
+export async function getAllItems() {
+  const db = await openDB();
+  const tx = db.transaction(STORE_ITEMS, 'readonly');
+  return idbReq(tx.objectStore(STORE_ITEMS).getAll());
+}
+
+export async function getItem(id) {
+  if (!id) return null;
+  const db = await openDB();
+  const tx = db.transaction(STORE_ITEMS, 'readonly');
+  return idbReq(tx.objectStore(STORE_ITEMS).get(id));
+}
+
+export async function getBlob(itemOrId) {
+  const item = typeof itemOrId === 'string' ? await getItem(itemOrId) : itemOrId;
+  return readBlob(item);
+}
+
+export async function listChildren(parentId = null, { includeTrashed = false } = {}) {
+  const all = await getAllItems();
+  return all.filter((it) => (it.parentId ?? null) === (parentId ?? null) && (includeTrashed ? true : !it.trashed));
+}
+
+export async function getBreadcrumbs(folderId) {
+  const trail = [];
+  const all = await getAllItems();
+  const map = new Map(all.map((i) => [i.id, i]));
+  let cur = folderId;
+  const guard = new Set();
+  while (cur && map.has(cur) && !guard.has(cur)) {
+    guard.add(cur);
+    const node = map.get(cur);
+    trail.unshift(node);
+    cur = node.parentId;
+  }
+  return trail;
+}
+
+async function resolveUniqueName(parentId, desiredName, ignoreId = null) {
+  const siblings = await listChildren(parentId, { includeTrashed: false });
+  const existing = new Set(siblings.filter((s) => s.id !== ignoreId).map((s) => s.name.toLowerCase()));
+  if (!existing.has(desiredName.toLowerCase())) return desiredName;
+
+  const { base, ext } = splitFilename(desiredName);
+  let n = 2;
+  while (existing.has(`${base} (${n})${ext}`.toLowerCase())) {
+    n++;
+  }
+  return `${base} (${n})${ext}`;
+}
+
+export async function createFolder(name, parentId = null) {
+  const trimmed = String(name || '').trim() || 'New Folder';
+  const uniqueName = await resolveUniqueName(parentId, trimmed);
+  const now = Date.now();
+  const folder = {
+    id: uid(),
+    name: uniqueName,
+    parentId: parentId ?? null,
+    type: 'folder',
+    mimeType: '',
+    size: 0,
+    createdAt: now,
+    updatedAt: now,
+    starred: false,
+    tags: [],
+    trashed: false,
+    trashedAt: null,
+    sha256: '',
+    storageKind: 'none',
+  };
+  return putItem(folder);
+}
+
+export async function saveFileBlob({ name, blob, parentId = null, mimeType = '' }) {
+  const safeName = await resolveUniqueName(parentId, String(name || 'untitled').trim() || 'untitled');
+  const id = uid();
+  const type = mimeType || blob.type || guessMime(safeName);
+  const typedBlob = blob.type === type ? blob : new Blob([blob], { type });
+  const [storageKind, sha256] = await Promise.all([
+    writeBlob(id, typedBlob),
+    computeSha256(typedBlob),
+  ]);
+  const now = Date.now();
+  const item = {
+    id,
+    name: safeName,
+    parentId: parentId ?? null,
+    type: 'file',
+    mimeType: type,
+    size: typedBlob.size,
+    createdAt: now,
+    updatedAt: now,
+    starred: false,
+    tags: [],
+    trashed: false,
+    trashedAt: null,
+    sha256,
+    storageKind,
+  };
+  return putItem(item);
+}
+
+export async function createTextFile(name, textContent = '', parentId = null) {
+  const mime = guessMime(name);
+  const blob = new Blob([textContent], { type: mime });
+  return saveFileBlob({ name, blob, parentId, mimeType: mime });
+}
+
+export async function updateFileContent(id, newBlobOrText) {
+  const item = await getItem(id);
+  if (!item || item.type !== 'file') throw new Error('File not found');
+  const blob = typeof newBlobOrText === 'string'
+    ? new Blob([newBlobOrText], { type: item.mimeType || 'text/plain;charset=utf-8' })
+    : newBlobOrText;
+  const [storageKind, sha256] = await Promise.all([
+    writeBlob(item.id, blob),
+    computeSha256(blob),
+  ]);
+  item.size = blob.size;
+  item.sha256 = sha256;
+  item.storageKind = storageKind;
+  item.updatedAt = Date.now();
+  return putItem(item);
+}
+
+/**
+ * Import FileList or Array of File objects.
+ * Automatically recreates nested folders when webkitRelativePath is present!
+ */
+export async function importFiles(fileList, baseParentId = null) {
+  const files = Array.from(fileList || []);
+  const folderCache = new Map(); // "parentId/seg" -> folderId
+  const imported = [];
+
+  async function ensureFolderPath(parts, startParentId) {
+    let curParent = startParentId;
+    const all = await getAllItems();
+    for (const seg of parts) {
+      const clean = seg.trim();
+      if (!clean) continue;
+      const cacheKey = `${curParent || 'root'}::${clean.toLowerCase()}`;
+      if (folderCache.has(cacheKey)) {
+        curParent = folderCache.get(cacheKey);
+        continue;
+      }
+      const existing = all.find(
+        (it) => !it.trashed && it.type === 'folder' && (it.parentId ?? null) === (curParent ?? null) && it.name.toLowerCase() === clean.toLowerCase()
+      );
+      if (existing) {
+        folderCache.set(cacheKey, existing.id);
+        curParent = existing.id;
+      } else {
+        const created = await createFolder(clean, curParent);
+        all.push(created);
+        folderCache.set(cacheKey, created.id);
+        curParent = created.id;
+      }
+    }
+    return curParent;
+  }
+
+  for (const file of files) {
+    let targetParent = baseParentId ?? null;
+    if (file.webkitRelativePath && file.webkitRelativePath.includes('/')) {
+      const parts = file.webkitRelativePath.split('/').filter(Boolean);
+      parts.pop(); // remove filename
+      if (parts.length > 0) {
+        targetParent = await ensureFolderPath(parts, baseParentId ?? null);
+      }
+    }
+    const saved = await saveFileBlob({
+      name: file.name,
+      blob: file,
+      parentId: targetParent,
+      mimeType: file.type || guessMime(file.name),
+    });
+    imported.push(saved);
+  }
+  return imported;
+}
+
+export async function renameItem(id, newName) {
+  const item = await getItem(id);
+  if (!item) return null;
+  const trimmed = String(newName || '').trim();
+  if (!trimmed || trimmed === item.name) return item;
+  item.name = await resolveUniqueName(item.parentId, trimmed, item.id);
+  item.updatedAt = Date.now();
+  return putItem(item);
+}
+
+export async function applyBatchRename(pairs) {
+  let count = 0;
+  for (const { id, newName } of pairs) {
+    const item = await getItem(id);
+    if (!item || !newName || item.name === newName) continue;
+    item.name = await resolveUniqueName(item.parentId, newName, item.id);
+    item.updatedAt = Date.now();
+    await putItem(item);
+    count++;
+  }
+  return count;
+}
+
+export async function toggleStar(id) {
+  const item = await getItem(id);
+  if (!item) return null;
+  item.starred = !item.starred;
+  return putItem(item);
+}
+
+export async function setItemTags(ids, tags) {
+  const uniqueTags = Array.from(new Set(tags));
+  for (const id of ids) {
+    const item = await getItem(id);
+    if (!item) continue;
+    item.tags = uniqueTags;
+    item.updatedAt = Date.now();
+    await putItem(item);
+  }
+}
+
+function collectDescendants(all, rootIds) {
+  const set = new Set(rootIds);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const it of all) {
+      if (it.parentId && set.has(it.parentId) && !set.has(it.id)) {
+        set.add(it.id);
+        changed = true;
+      }
+    }
+  }
+  return set;
+}
+
+export async function moveItems(ids, targetParentId) {
+  const all = await getAllItems();
+  const forbidden = collectDescendants(all, ids);
+  if (targetParentId && forbidden.has(targetParentId)) {
+    throw new Error('Cannot move a folder into itself.');
+  }
+  let moved = 0;
+  for (const id of ids) {
+    const item = all.find((x) => x.id === id);
+    if (!item || (item.parentId ?? null) === (targetParentId ?? null)) continue;
+    item.name = await resolveUniqueName(targetParentId ?? null, item.name, item.id);
+    item.parentId = targetParentId ?? null;
+    item.updatedAt = Date.now();
+    await putItem(item);
+    moved++;
+  }
+  return moved;
+}
+
+export async function copyItems(ids, targetParentId) {
+  const all = await getAllItems();
+  const byParent = new Map();
+  for (const it of all) {
+    if (it.trashed) continue;
+    const k = it.parentId ?? '__root__';
+    if (!byParent.has(k)) byParent.set(k, []);
+    byParent.get(k).push(it);
+  }
+
+  async function cloneNode(node, newParentId) {
+    if (node.type === 'folder') {
+      const folderCopy = await createFolder(node.name, newParentId);
+      folderCopy.tags = [...(node.tags || [])];
+      await putItem(folderCopy);
+      const kids = byParent.get(node.id) || [];
+      for (const k of kids) {
+        await cloneNode(k, folderCopy.id);
+      }
+      return folderCopy;
+    } else {
+      const blob = await readBlob(node);
+      const copy = await saveFileBlob({
+        name: node.name,
+        blob: blob || new Blob([]),
+        parentId: newParentId,
+        mimeType: node.mimeType,
+      });
+      copy.tags = [...(node.tags || [])];
+      await putItem(copy);
+      return copy;
+    }
+  }
+
+  let count = 0;
+  for (const id of ids) {
+    const node = all.find((x) => x.id === id);
+    if (!node) continue;
+    await cloneNode(node, targetParentId ?? null);
+    count++;
+  }
+  return count;
+}
+
+export async function trashItems(ids) {
+  const all = await getAllItems();
+  const targetSet = collectDescendants(all, ids);
+  const now = Date.now();
+  for (const it of all) {
+    if (targetSet.has(it.id)) {
+      it.trashed = true;
+      it.trashedAt = now;
+      await putItem(it);
+    }
+  }
+  return ids.length;
+}
+
+export async function restoreItems(ids) {
+  const all = await getAllItems();
+  const byId = new Map(all.map((i) => [i.id, i]));
+  const targetSet = collectDescendants(all, ids);
+  for (const it of all) {
+    if (targetSet.has(it.id)) {
+      // If parent folder is still trashed or missing, restore top item to root
+      if (ids.includes(it.id) && it.parentId) {
+        const parent = byId.get(it.parentId);
+        if (!parent || (parent.trashed && !targetSet.has(parent.id))) {
+          it.parentId = null;
+        }
+      }
+      it.trashed = false;
+      it.trashedAt = null;
+      await putItem(it);
+    }
+  }
+  return ids.length;
+}
+
+export async function deleteForever(ids) {
+  const all = await getAllItems();
+  const targetSet = collectDescendants(all, ids);
+  for (const it of all) {
+    if (targetSet.has(it.id)) {
+      await deleteBlob(it);
+      await removeItemMeta(it.id);
+    }
+  }
+}
+
+export async function emptyTrash() {
+  const all = await getAllItems();
+  const trashed = all.filter((i) => i.trashed);
+  for (const it of trashed) {
+    await deleteBlob(it);
+    await removeItemMeta(it.id);
+  }
+  return trashed.length;
+}
+
+export async function resetAllData() {
+  const all = await getAllItems();
+  for (const it of all) {
+    await deleteBlob(it);
+    await removeItemMeta(it.id);
+  }
+}
+
+export async function getStorageStats() {
+  const all = await getAllItems();
+  const active = all.filter((i) => !i.trashed && i.type === 'file');
+  const trashed = all.filter((i) => i.trashed && i.type === 'file');
+
+  const categories = {
+    image:   { size: 0, count: 0, color: '#0EA5E9' },
+    video:   { size: 0, count: 0, color: '#AF52DE' },
+    audio:   { size: 0, count: 0, color: '#FF2D55' },
+    pdf:     { size: 0, count: 0, color: '#FF3B30' },
+    archive: { size: 0, count: 0, color: '#F59E0B' },
+    code:    { size: 0, count: 0, color: '#5856D6' },
+    doc:     { size: 0, count: 0, color: '#24B47E' },
+    other:   { size: 0, count: 0, color: '#8E8E93' },
+  };
+
+  let totalSize = 0;
+  for (const f of active) {
+    const cat = getFileCategory(f);
+    const bucket = categories[cat] || categories.other;
+    bucket.size += f.size || 0;
+    bucket.count += 1;
+    totalSize += f.size || 0;
+  }
+
+  let trashSize = 0;
+  for (const f of trashed) trashSize += f.size || 0;
+
+  let browserQuota = 0;
+  let browserUsage = 0;
+  try {
+    if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+      const est = await navigator.storage.estimate();
+      browserQuota = est.quota || 0;
+      browserUsage = est.usage || 0;
+    }
+  } catch {}
+
+  return {
+    totalSize,
+    totalFiles: active.length,
+    totalFolders: all.filter((i) => !i.trashed && i.type === 'folder').length,
+    trashCount: all.filter((i) => i.trashed).length,
+    trashSize,
+    categories,
+    browserQuota,
+    browserUsage,
+  };
+}
+
+export async function findDuplicates() {
+  const all = await getAllItems();
+  const activeFiles = all.filter((i) => !i.trashed && i.type === 'file' && i.sha256 && i.size > 0);
+  const groups = new Map();
+  for (const f of activeFiles) {
+    const key = `${f.size}:${f.sha256}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(f);
+  }
+  const dupGroups = [];
+  for (const [, files] of groups) {
+    if (files.length > 1) {
+      files.sort((a, b) => b.updatedAt - a.updatedAt);
+      dupGroups.push({
+        sha256: files[0].sha256,
+        size: files[0].size,
+        reclaimable: files[0].size * (files.length - 1),
+        files,
+      });
+    }
+  }
+  dupGroups.sort((a, b) => b.reclaimable - a.reclaimable);
+  return dupGroups;
+}
+
+/**
+ * Collect entries recursively for ZIP compression
+ */
+export async function collectZipEntries(ids) {
+  const all = await getAllItems();
+  const byId = new Map(all.map((i) => [i.id, i]));
+  const childrenMap = new Map();
+  for (const it of all) {
+    if (it.trashed) continue;
+    const k = it.parentId ?? '__root__';
+    if (!childrenMap.has(k)) childrenMap.set(k, []);
+    childrenMap.get(k).push(it);
+  }
+
+  const entries = [];
+  async function walk(item, prefix) {
+    if (item.type === 'folder') {
+      const kids = childrenMap.get(item.id) || [];
+      if (kids.length === 0) {
+        entries.push({ path: `${prefix}${item.name}/`, data: new Uint8Array(0), modified: item.updatedAt });
+      } else {
+        for (const k of kids) {
+          await walk(k, `${prefix}${item.name}/`);
+        }
+      }
+    } else {
+      const blob = await readBlob(item);
+      entries.push({
+        path: `${prefix}${item.name}`,
+        data: blob || new Uint8Array(0),
+        modified: item.updatedAt,
+      });
+    }
+  }
+
+  const targets = ids && ids.length > 0
+    ? ids.map((id) => byId.get(id)).filter(Boolean)
+    : (childrenMap.get('__root__') || []);
+
+  for (const item of targets) {
+    await walk(item, '');
+  }
+  return entries;
+}
+
+export function guessMime(filename = '') {
+  const ext = (filename.split('.').pop() || '').toLowerCase();
+  const map = {
+    txt: 'text/plain;charset=utf-8',
+    md: 'text/markdown;charset=utf-8',
+    json: 'application/json;charset=utf-8',
+    csv: 'text/csv;charset=utf-8',
+    html: 'text/html;charset=utf-8',
+    css: 'text/css;charset=utf-8',
+    js: 'text/javascript;charset=utf-8',
+    xml: 'application/xml;charset=utf-8',
+    yaml: 'text/yaml;charset=utf-8',
+    yml: 'text/yaml;charset=utf-8',
+    svg: 'image/svg+xml',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    pdf: 'application/pdf',
+    zip: 'application/zip',
+    mp3: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    wav: 'audio/wav',
+    mp4: 'video/mp4',
+    mov: 'video/quicktime',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+/**
+ * Seed a helpful sample workspace so users can immediately test every iOS feature
+ */
+export async function seedDemoWorkspace() {
+  const docsFolder = await createFolder('Tài liệu cá nhân', null);
+  const mediaFolder = await createFolder('Ảnh & Thiết kế', null);
+  const workFolder = await createFolder('Dự án iPhone', null);
+
+  const readmeMd = `# Chào mừng đến với FilesHelper 📱
+
+**FilesHelper** là ứng dụng PWA quản lý tệp chuyên nghiệp tối ưu cho iPhone, giúp giải quyết những hạn chế của ứng dụng *Tệp (Files)* mặc định trên iOS.
+
+## Tính năng nổi bật
+- **Đổi tên hàng loạt**: Thêm tiền tố, đánh số thứ tự \`001, 002...\`, tìm & thay thế có xem trước.
+- **Xem & giải nén .ZIP thông minh**: Xem danh sách bên trong tệp nén trước khi giải nén.
+- **Chỉnh sửa trực tiếp**: Sửa tệp \`.txt\`, \`.md\`, \`.json\`, \`.csv\` ngay trên iPhone.
+- **Tìm tệp trùng lặp bằng SHA-256**: Dọn dẹp bản sao dư thừa chỉ với 1 chạm.
+- **Nén & đổi định dạng ảnh**: Chuyển sang WebP/JPEG, thu gọn dung lượng nhanh chóng.
+
+> Mẹo: Chạm nút **Chia sẻ** trên Safari rồi chọn **Thêm vào MH chính** để chạy toàn màn hình như app gốc!
+`;
+
+  const welcomeFile = await createTextFile('Huong-Dan-Nhanh.md', readmeMd, null);
+  welcomeFile.starred = true;
+  welcomeFile.tags = ['blue'];
+  await putItem(welcomeFile);
+
+  const configJson = JSON.stringify({
+    app: 'FilesHelper',
+    domain: 'fileshelper.github.io',
+    iosOptimized: true,
+    features: ['OPFS/IndexedDB', 'Batch Rename', 'ZIP Inspector', 'Duplicate SHA-256', 'Image Optimizer'],
+    privacy: '100% On-Device Local Storage'
+  }, null, 2);
+
+  const cfg = await createTextFile('cau-hinh-du-an.json', configJson, workFolder.id);
+  cfg.tags = ['purple'];
+  await putItem(cfg);
+
+  const checklist = await createTextFile(
+    'Checklist-Cong-Viec.txt',
+    '1. Nhập tài liệu từ iPhone Files\n2. Phân loại theo thẻ màu\n3. Nén gửi khách hàng qua Zalo/AirDrop\n4. Dọn dẹp tệp trùng lặp hàng tuần\n',
+    docsFolder.id
+  );
+  checklist.tags = ['orange'];
+  await putItem(checklist);
+
+  // Create a crisp sample SVG image & a duplicate copy so Duplicate Finder can be tested immediately
+  const sampleSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600" viewBox="0 0 900 600">
+    <defs>
+      <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#EBF5FF"/>
+        <stop offset="100%" stop-color="#C8E1FF"/>
+      </linearGradient>
+    </defs>
+    <rect width="900" height="600" rx="36" fill="url(#g)"/>
+    <circle cx="720" cy="140" r="120" fill="#007AFF" fill-opacity="0.12"/>
+    <circle cx="160" cy="480" r="150" fill="#0EA5E9" fill-opacity="0.14"/>
+    <rect x="110" y="130" width="680" height="340" rx="28" fill="#FFFFFF" fill-opacity="0.92"/>
+    <text x="160" y="255" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="48" font-weight="800" fill="#0F172A">FilesHelper for iPhone</text>
+    <text x="160" y="315" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="26" fill="#475569">Clean Light Interface • Offline PWA • Zero Cloud</text>
+    <rect x="160" y="360" width="230" height="52" rx="26" fill="#007AFF"/>
+    <text x="205" y="394" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF">fileshelper.github.io</text>
+  </svg>`;
+
+  const img1 = await saveFileBlob({
+    name: 'Poster-FilesHelper.svg',
+    blob: new Blob([sampleSvg], { type: 'image/svg+xml' }),
+    parentId: mediaFolder.id,
+    mimeType: 'image/svg+xml',
+  });
+  img1.starred = true;
+  img1.tags = ['green'];
+  await putItem(img1);
+
+  // Sample duplicate file for demonstrating Duplicate Finder
+  await saveFileBlob({
+    name: 'Poster-FilesHelper-ban-sao.svg',
+    blob: new Blob([sampleSvg], { type: 'image/svg+xml' }),
+    parentId: docsFolder.id,
+    mimeType: 'image/svg+xml',
+  });
+
+  // Sample real ZIP archive so ZIP Inspector works out-of-the-box!
+  const sampleZipBlob = await createZipBlob([
+    { path: 'bao-cao/tom-tat.txt', data: 'Báo cáo tuần mẫu bên trong tệp nén ZIP.\nBạn có thể xem trước mà không cần giải nén toàn bộ!' },
+    { path: 'bao-cao/du-lieu.json', data: JSON.stringify({ status: 'ok', items: 42, device: 'iPhone' }, null, 2) },
+  ]);
+  await saveFileBlob({
+    name: 'Goi-Tai-Lieu-Mau.zip',
+    blob: sampleZipBlob,
+    parentId: workFolder.id,
+    mimeType: 'application/zip',
+  });
+}
