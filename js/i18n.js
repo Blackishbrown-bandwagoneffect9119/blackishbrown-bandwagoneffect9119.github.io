@@ -47,7 +47,7 @@ const DICT = {
     selectAll: 'Chọn hết',
 
     emptyFolderTitle: 'Thư mục đang trống',
-    emptyFolderDesc: 'Nhập tệp từ iPhone Files / Ảnh, tạo thư mục, hoặc tạo nhanh tệp văn bản & Markdown.',
+    emptyFolderDesc: 'Chạm nút + ở góc trên để nhập tệp, ảnh & video, tạo thư mục hoặc ghi chú.',
     emptySearchTitle: 'Không tìm thấy tệp phù hợp',
     emptySearchDesc: 'Thử từ khóa khác hoặc bỏ bộ lọc thẻ màu đang bật.',
     loadDemoBtn: 'Tải dữ liệu mẫu',
@@ -124,7 +124,7 @@ const DICT = {
     demoSub: 'Thêm sẵn ghi chú Markdown, JSON, ảnh mẫu & tệp ZIP để thử',
     resetTitle: 'Xóa toàn bộ dữ liệu kho tệp',
     resetSub: 'Đặt lại FilesHelper về trạng thái sạch ban đầu',
-    iosNoteHtml: '<strong>Quyền riêng tư & Cơ chế iOS:</strong> Toàn bộ tệp của bạn được lưu <strong>100% cục bộ trên iPhone</strong> (OPFS / IndexedDB), không tải lên máy chủ nào. Do cơ chế bảo mật sandbox của iOS Safari, hãy dùng nút <strong>Nhập tệp</strong> để đưa tệp vào xử lý và <strong>Chia sẻ / Lưu về iPhone</strong> để xuất ngược về ứng dụng Apple Files hoặc Ảnh.',
+    iosNoteHtml: '<strong>Quyền riêng tư & Cơ chế iOS:</strong> Toàn bộ tệp của bạn được lưu <strong>100% cục bộ trên iPhone</strong> (OPFS / IndexedDB), không tải lên máy chủ nào. Do cơ chế bảo mật sandbox của iOS Safari, hãy dùng nút <strong>+</strong> để đưa tệp vào xử lý và <strong>Chia sẻ / Lưu về iPhone</strong> để xuất ngược về ứng dụng Apple Files hoặc Ảnh.',
 
     installBannerTitle: 'Thêm FilesHelper vào Màn hình chính',
     installBannerDesc: 'Chạm biểu tượng Chia sẻ trên Safari → "Thêm vào MH chính" để mở toàn màn hình.',
@@ -182,7 +182,7 @@ const DICT = {
     selectAll: 'Select All',
 
     emptyFolderTitle: 'This folder is empty',
-    emptyFolderDesc: 'Import files from iOS Files or Photos, create folders, or draft Markdown & JSON notes.',
+    emptyFolderDesc: 'Tap the + button at the top to import files, photos & videos, or create a folder or note.',
     emptySearchTitle: 'No matching files',
     emptySearchDesc: 'Try a different keyword or clear active color tag filters.',
     loadDemoBtn: 'Load Sample Files',
@@ -259,7 +259,7 @@ const DICT = {
     demoSub: 'Add sample Markdown, JSON, image & ZIP archive to explore',
     resetTitle: 'Erase All Local Files',
     resetSub: 'Reset FilesHelper vault to an empty state',
-    iosNoteHtml: '<strong>Privacy & iOS Architecture:</strong> All files stay <strong>100% on your iPhone</strong> (OPFS / IndexedDB) with zero cloud uploads. Due to iOS Safari sandbox security, use <strong>Import</strong> to bring files in and <strong>Share / Save to iPhone</strong> to export back to Apple Files or Photos.',
+    iosNoteHtml: '<strong>Privacy & iOS Architecture:</strong> All files stay <strong>100% on your iPhone</strong> (OPFS / IndexedDB) with zero cloud uploads. Due to iOS Safari sandbox security, use the <strong>+</strong> button to bring files in and <strong>Share / Save to iPhone</strong> to export back to Apple Files or Photos.',
 
     installBannerTitle: 'Install FilesHelper on Home Screen',
     installBannerDesc: 'Tap the Safari Share button → "Add to Home Screen" for full-screen native experience.',

@@ -11,11 +11,17 @@ import {
 import { Icons, categoryIcon } from './icons.js';
 import * as Storage from './storage.js';
 import * as Thumbnails from './thumbnails.js';
-import { createZipBlob, parseZip, extractZipEntry } from './zip.js';
-import { computeBatchRename, optimizeImageBlob, renderMarkdownSafe, shareOrDownloadFiles } from './tools.js';
+import { createZipBlob } from './zip.js';
+import { computeBatchRename, optimizeImageBlob, shareOrDownloadFiles } from './tools.js';
 import { showToast, openSheet, openActionSheet, openPromptSheet, openConfirmSheet } from './ui.js';
+import * as Viewer from './viewer.js';
 
+const L = (vi, en) => (getLang() === 'vi' ? vi : en);
+
+// Base layouts for ordinary folders. 'media' (YouTube-style) is chosen automatically
+// for folders where photos + videos are more than half of the items.
 const VALID_VIEWS = ['grid3', 'grid2', 'list'];
+const ALL_VIEWS = ['media', 'grid3', 'grid2', 'list'];
 
 const state = {
   tab: 'files',            // 'files' | 'recent' | 'tools' | 'manage'
@@ -32,10 +38,21 @@ const state = {
     if (saved === 'grid') return 'grid3';
     return 'grid3'; // Default to high-density 3-column visual thumbnail grid!
   })(),
+  // Per-context layout overrides, e.g. { "folder:<id>": "grid3" }
+  folderViews: (() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem('fh_folder_views') || '{}');
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  })(),
   sortBy: localStorage.getItem('fh_sort') || 'date',
   selectMode: false,
   selectedIds: new Set(),
   allItems: [],
+  itemsById: new Map(),
+  recentList: [],
   stats: null,
   installDismissed: localStorage.getItem('fh_install_dismissed') === '1',
 };
@@ -51,9 +68,20 @@ function isIosSafariNotStandalone() {
 // Thumbnail Hydration (Images, Videos, PDFs)
 // ==========================================================================
 
-function renderThumbInner(item, cat, thumb, isGrid) {
+// kind: 'grid' | 'grid2' | 'list' | 'yt' (16:9 video card) | 'tile' (photo gallery square)
+function renderThumbInner(item, cat, thumb, kind = 'grid') {
+  const isGrid = kind === 'grid' || kind === 'grid2' || kind === 'tile';
   if (!thumb || !thumb.url) {
-    return categoryIcon(cat, isGrid ? (state.viewMode === 'grid2' ? 38 : 30) : 21);
+    const iconSize = { yt: 40, tile: 26, grid: 30, grid2: 38 }[kind] || 21;
+    return categoryIcon(cat, iconSize);
+  }
+
+  if (kind === 'yt') {
+    const dur = cat === 'video' ? Thumbnails.formatDuration(thumb.duration) : '';
+    return `
+      <img src="${thumb.url}" alt="" loading="lazy" draggable="false" />
+      ${dur ? `<span class="yt-duration">${escapeHtml(dur)}</span>` : ''}
+    `;
   }
 
   if (cat === 'video') {
@@ -89,34 +117,76 @@ function renderThumbInner(item, cat, thumb, isGrid) {
   return `<img src="${thumb.url}" alt="" loading="lazy" />`;
 }
 
-function hydrateThumbnails(items) {
-  const candidates = items.filter((it) => Thumbnails.isThumbnailSupported(it));
-  if (candidates.length === 0) return;
+// Thumbnails are generated lazily, only for slots that scroll near the viewport,
+// so a folder with hundreds of photos does not decode everything at once.
+let thumbObserver = null;
+const observedSlots = new Set();
 
-  for (const item of candidates) {
-    const cached = Thumbnails.getCachedThumbSync(item);
-    if (cached) continue;
-
-    Thumbnails.ensureThumbnail(item).then((thumb) => {
-      if (!thumb || !thumb.url) return;
-      const cat = getFileCategory(item);
-      document.querySelectorAll(`[data-thumb-id="${item.id}"]`).forEach((slot) => {
-        const isGrid = slot.dataset.thumbKind === 'grid';
-        slot.innerHTML = renderThumbInner(item, cat, thumb, isGrid);
-      });
-      // Also update subtle metadata subtitle in list view (duration / page count)
-      if (cat === 'video' && thumb.duration > 0) {
-        const dur = Thumbnails.formatDuration(thumb.duration);
-        document.querySelectorAll(`[data-meta-extra="${item.id}"]`).forEach((el) => {
-          el.textContent = `• ${dur}`;
-        });
-      } else if (cat === 'pdf' && thumb.pageCount > 0) {
-        document.querySelectorAll(`[data-meta-extra="${item.id}"]`).forEach((el) => {
-          el.textContent = `• ${thumb.pageCount}p`;
-        });
-      }
+function applyThumbToSlots(item, thumb) {
+  const cat = getFileCategory(item);
+  document.querySelectorAll(`[data-thumb-id="${item.id}"]`).forEach((slot) => {
+    slot.innerHTML = renderThumbInner(item, cat, thumb, slot.dataset.thumbKind || 'grid');
+    slot.dataset.thumbReady = '1';
+  });
+  // Also update subtle metadata subtitle in list view (duration / page count)
+  if (cat === 'video' && thumb.duration > 0) {
+    const dur = Thumbnails.formatDuration(thumb.duration);
+    document.querySelectorAll(`[data-meta-extra="${item.id}"]`).forEach((el) => {
+      el.textContent = `• ${dur}`;
+    });
+  } else if (cat === 'pdf' && thumb.pageCount > 0) {
+    document.querySelectorAll(`[data-meta-extra="${item.id}"]`).forEach((el) => {
+      el.textContent = `• ${thumb.pageCount}p`;
     });
   }
+}
+
+function requestThumb(id) {
+  const item = state.itemsById.get(id);
+  if (!item || !Thumbnails.isThumbnailSupported(item)) return;
+  Thumbnails.ensureThumbnail(item).then((thumb) => {
+    if (thumb && thumb.url) applyThumbToSlots(item, thumb);
+  });
+}
+
+function getThumbObserver() {
+  if (thumbObserver || typeof IntersectionObserver === 'undefined') return thumbObserver;
+  thumbObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      thumbObserver.unobserve(entry.target);
+      observedSlots.delete(entry.target);
+      requestThumb(entry.target.dataset.thumbId);
+    }
+  }, { rootMargin: '600px 0px' });
+  return thumbObserver;
+}
+
+function hydrateThumbnails(rootEl = document) {
+  if (!rootEl) return;
+  const io = getThumbObserver();
+  // Drop slots that were removed by a re-render
+  for (const slot of observedSlots) {
+    if (!slot.isConnected) {
+      io?.unobserve(slot);
+      observedSlots.delete(slot);
+    }
+  }
+  rootEl.querySelectorAll('[data-thumb-id]').forEach((slot) => {
+    if (slot.dataset.thumbReady === '1' || observedSlots.has(slot)) return;
+    const item = state.itemsById.get(slot.dataset.thumbId);
+    if (!item || !Thumbnails.isThumbnailSupported(item)) return;
+    if (io) {
+      io.observe(slot);
+      observedSlots.add(slot);
+    } else {
+      requestThumb(item.id);
+    }
+  });
+}
+
+function thumbSlotAttrs(item, kind, thumb) {
+  return `data-thumb-id="${item.id}" data-thumb-kind="${kind}" ${thumb ? 'data-thumb-ready="1"' : ''}`;
 }
 
 // ==========================================================================
@@ -129,6 +199,7 @@ async function refreshData() {
     Storage.getStorageStats(),
   ]);
   state.allItems = allItems;
+  state.itemsById = new Map(allItems.map((i) => [i.id, i]));
   state.stats = stats;
   render();
 }
@@ -177,17 +248,107 @@ function countFolderChildren(folderId) {
   return state.allItems.filter((i) => !i.trashed && i.parentId === folderId).length;
 }
 
-function viewModeIcon(mode) {
-  if (mode === 'grid3') return Icons.grid3(17);
-  if (mode === 'grid2') return Icons.grid(17);
-  return Icons.list(17);
+// ---------- Layout resolution (auto "Media" layout for photo/video folders) ----------
+
+function isMediaHeavy(items) {
+  if (!items || items.length === 0) return false;
+  let media = 0;
+  for (const it of items) {
+    const cat = getFileCategory(it);
+    if (cat === 'image' || cat === 'video') media++;
+  }
+  return media > 0 && media / items.length > 0.5;
 }
 
-function cycleViewMode() {
-  const idx = VALID_VIEWS.indexOf(state.viewMode);
-  state.viewMode = VALID_VIEWS[(idx + 1) % VALID_VIEWS.length];
-  try { localStorage.setItem('fh_view', state.viewMode); } catch {}
+function currentViewKey() {
+  if (state.tab === 'recent') return `recent:${state.recentSegment}:${state.categoryFilter || ''}`;
+  if (state.searchQuery.trim() || state.tagFilter) return 'filter';
+  return `folder:${state.currentFolderId || 'root'}`;
+}
+
+function resolveView(items, key) {
+  const override = key ? state.folderViews[key] : null;
+  if (override && ALL_VIEWS.includes(override)) return override;
+  return isMediaHeavy(items) ? 'media' : state.viewMode;
+}
+
+function setViewFor(mode, items, key) {
+  if (isMediaHeavy(items)) {
+    // Media folder: "media" is the default, other layouts are remembered per folder
+    if (mode === 'media') delete state.folderViews[key];
+    else state.folderViews[key] = mode;
+  } else if (mode === 'media') {
+    state.folderViews[key] = 'media';
+  } else {
+    // Ordinary folder: keep the old global behaviour
+    delete state.folderViews[key];
+    state.viewMode = mode;
+    try { localStorage.setItem('fh_view', mode); } catch {}
+  }
+  try { localStorage.setItem('fh_folder_views', JSON.stringify(state.folderViews)); } catch {}
   render();
+}
+
+function enterSelectMode(preselectId = null) {
+  state.selectMode = true;
+  state.selectedIds.clear();
+  if (preselectId) state.selectedIds.add(preselectId);
+  render();
+}
+
+function openOptionsMenu(items, key, { allowSelect = true, allowSort = true, allowTags = true } = {}) {
+  const effective = resolveView(items, key);
+  const heavy = isMediaHeavy(items);
+  const mark = (on) => (on ? '  ✓' : '');
+  const groups = [];
+
+  if (allowSelect) {
+    groups.push([{ label: L('Chọn nhiều mục', 'Select items'), icon: Icons.check(18), onClick: () => enterSelectMode() }]);
+  }
+
+  groups.push([
+    {
+      label: L('Media (kiểu YouTube)', 'Media (YouTube style)') + (heavy ? L(' · tự động', ' · auto') : '') + mark(effective === 'media'),
+      icon: Icons.video(18),
+      onClick: () => setViewFor('media', items, key),
+    },
+    { label: L('Lưới 3 cột', '3-column grid') + mark(effective === 'grid3'), icon: Icons.grid3(17), onClick: () => setViewFor('grid3', items, key) },
+    { label: L('Lưới 2 cột', '2-column grid') + mark(effective === 'grid2'), icon: Icons.grid(17), onClick: () => setViewFor('grid2', items, key) },
+    { label: L('Danh sách', 'List') + mark(effective === 'list'), icon: Icons.list(17), onClick: () => setViewFor('list', items, key) },
+  ]);
+
+  if (allowSort) {
+    const opts = [
+      { id: 'date', label: t('sortDate') },
+      { id: 'name', label: t('sortName') },
+      { id: 'size', label: t('sortSize') },
+      { id: 'type', label: t('sortType') },
+    ];
+    groups.push(opts.map((o) => ({
+      label: `${L('Sắp xếp', 'Sort')}: ${o.label}${mark(state.sortBy === o.id)}`,
+      icon: Icons.sort(17),
+      onClick: () => {
+        state.sortBy = o.id;
+        try { localStorage.setItem('fh_sort', o.id); } catch {}
+        render();
+      },
+    })));
+  }
+
+  if (allowTags) {
+    const tagsShown = state.tagsOpen || Boolean(state.tagFilter);
+    groups.push([{
+      label: tagsShown ? L('Ẩn bộ lọc thẻ màu', 'Hide color tag filter') : L('Lọc theo thẻ màu', 'Filter by color tag'),
+      icon: Icons.tag(18),
+      onClick: () => {
+        state.tagsOpen = !tagsShown;
+        if (!state.tagsOpen) state.tagFilter = null;
+        render();
+      },
+    }]);
+  }
+
+  openActionSheet(L('Tùy chọn hiển thị', 'View options'), groups);
 }
 
 // ==========================================================================
@@ -199,6 +360,7 @@ function render() {
   renderMain();
   renderSelectionBar();
   renderBottomTabs();
+  Viewer.syncViewer();
 }
 
 function renderTopNav() {
@@ -234,34 +396,29 @@ function renderTopNav() {
   `;
 
   if (inSubfolder) {
-    const curFolder = state.allItems.find((i) => i.id === state.currentFolderId);
+    const curFolder = state.itemsById.get(state.currentFolderId);
     leftHtml = `
-      <button type="button" class="nav-back-btn" id="btn-nav-back">
-        ${Icons.chevronLeft(20)}
-        <span style="max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(curFolder?.name || t('rootName'))}</span>
+      <button type="button" class="icon-btn nav-back-icon" id="btn-nav-back" aria-label="${escapeHtml(t('back'))}">
+        ${Icons.chevronLeft(22)}
       </button>
+      <span class="nav-title nav-folder-title">${escapeHtml(curFolder?.name || t('rootName'))}</span>
     `;
   }
 
+  // Compact iOS-style toolbar: Search · Options (select / layout / sort / tags) · Add
   const rightHtml = state.tab === 'files' ? `
-    <button type="button" class="icon-btn ${state.searchOpen || state.searchQuery ? 'active' : ''}" id="btn-toggle-search" aria-label="Search">
+    <button type="button" class="icon-btn ${state.searchOpen || state.searchQuery ? 'active' : ''}" id="btn-toggle-search" aria-label="${escapeHtml(L('Tìm kiếm', 'Search'))}">
       ${Icons.search(18)}
     </button>
-    <button type="button" class="icon-btn" id="btn-top-sort" aria-label="Sort">
-      ${Icons.sort(18)}
+    <button type="button" class="icon-btn" id="btn-top-more" aria-label="${escapeHtml(L('Tùy chọn hiển thị', 'View options'))}">
+      ${Icons.more(19)}
     </button>
-    <button type="button" class="icon-btn" id="btn-top-view" aria-label="View mode">
-      ${viewModeIcon(state.viewMode)}
-    </button>
-    <button type="button" class="icon-btn" id="btn-quick-select" aria-label="${escapeHtml(t('select'))}">
-      ${Icons.check(17)}
-    </button>
-    <button type="button" class="icon-btn primary" id="btn-top-add" aria-label="${escapeHtml(t('qaImport'))}">
+    <button type="button" class="icon-btn primary" id="btn-top-add" aria-label="${escapeHtml(L('Thêm', 'Add'))}">
       ${Icons.plus(19)}
     </button>
   ` : (state.tab === 'recent' ? `
-    <button type="button" class="icon-btn" id="btn-top-view" aria-label="View mode">
-      ${viewModeIcon(state.viewMode)}
+    <button type="button" class="icon-btn" id="btn-top-more" aria-label="${escapeHtml(L('Tùy chọn hiển thị', 'View options'))}">
+      ${Icons.more(19)}
     </button>
     <button type="button" class="pill-btn subtle" id="btn-lang-quick">${getLang().toUpperCase()}</button>
   ` : `
@@ -274,9 +431,10 @@ function renderTopNav() {
   `;
 
   el.querySelector('#btn-nav-back')?.addEventListener('click', () => {
-    const cur = state.allItems.find((i) => i.id === state.currentFolderId);
+    const cur = state.itemsById.get(state.currentFolderId);
     state.currentFolderId = cur?.parentId ?? null;
     render();
+    window.scrollTo({ top: 0, behavior: 'instant' });
   });
   el.querySelector('#btn-toggle-search')?.addEventListener('click', () => {
     state.searchOpen = !state.searchOpen;
@@ -288,12 +446,12 @@ function renderTopNav() {
       setTimeout(() => document.getElementById('fh-search-input')?.focus(), 40);
     }
   });
-  el.querySelector('#btn-top-sort')?.addEventListener('click', openSortSheet);
-  el.querySelector('#btn-top-view')?.addEventListener('click', cycleViewMode);
-  el.querySelector('#btn-quick-select')?.addEventListener('click', () => {
-    state.selectMode = true;
-    state.selectedIds.clear();
-    render();
+  el.querySelector('#btn-top-more')?.addEventListener('click', () => {
+    if (state.tab === 'recent') {
+      openOptionsMenu(state.recentList, currentViewKey(), { allowSelect: false, allowSort: false, allowTags: false });
+    } else {
+      openOptionsMenu(getVisibleFilesForBrowse(), currentViewKey());
+    }
   });
   el.querySelector('#btn-top-add')?.addEventListener('click', openAddActionSheet);
   el.querySelector('#btn-lang-quick')?.addEventListener('click', () => {
@@ -316,27 +474,35 @@ function renderMain() {
 }
 
 // ---------- TAB 1: FILES (Maximized Screen Space!) ----------
+function getFolderTrail() {
+  const trail = [];
+  if (!state.currentFolderId || state.searchQuery || state.tagFilter) return trail;
+  let cur = state.currentFolderId;
+  const guard = new Set();
+  while (cur && state.itemsById.has(cur) && !guard.has(cur)) {
+    guard.add(cur);
+    const node = state.itemsById.get(cur);
+    trail.unshift(node);
+    cur = node.parentId;
+  }
+  return trail;
+}
+
+function renderRegion(items, key) {
+  if (items.length === 0) return renderEmptyState();
+  return renderItemsCollection(items, key) + renderListFooter(items);
+}
+
 function renderFilesTab(container) {
   const items = getVisibleFilesForBrowse();
+  const viewKey = currentViewKey();
   const showInstall = isIosSafariNotStandalone() && !state.installDismissed;
   const showSearch = state.searchOpen || Boolean(state.searchQuery);
   const showTags = state.tagsOpen || Boolean(state.tagFilter);
+  const trail = getFolderTrail();
 
-  const trail = [];
-  if (state.currentFolderId && !state.searchQuery && !state.tagFilter) {
-    const map = new Map(state.allItems.map((i) => [i.id, i]));
-    let cur = state.currentFolderId;
-    const guard = new Set();
-    while (cur && map.has(cur) && !guard.has(cur)) {
-      guard.add(cur);
-      const node = map.get(cur);
-      trail.unshift(node);
-      cur = node.parentId;
-    }
-  }
-
-  const activeTagObj = state.tagFilter ? COLOR_TAGS.find((c) => c.id === state.tagFilter) : null;
-
+  // No permanent toolbar rows: path chips only for nested folders (2+ levels),
+  // tag chips only when the filter is switched on from the ••• menu.
   container.innerHTML = `
     ${showInstall ? `
       <div class="install-banner">
@@ -362,31 +528,17 @@ function renderFilesTab(container) {
       </div>
     ` : ''}
 
-    <div class="context-strip">
-      <div class="context-left">
-        ${trail.length > 0 ? `
-          <button type="button" class="crumb-btn" data-crumb-id="">${escapeHtml(t('rootName'))}</button>
-          ${trail.map((node, idx) => `
-            <span class="crumb-sep">${Icons.chevronRight(12)}</span>
-            <button type="button" class="crumb-btn ${idx === trail.length - 1 ? 'active' : ''}" data-crumb-id="${node.id}">
-              ${escapeHtml(node.name)}
-            </button>
-          `).join('')}
-        ` : `
-          <span class="count-pill" id="files-count-label">${escapeHtml(t('itemsCount', items.length))}</span>
-        `}
-      </div>
-      <div class="context-right">
-        <button type="button" class="micro-btn ${showTags ? 'active' : ''}" id="btn-toggle-tags">
-          ${activeTagObj ? `<span class="chip-dot" style="background:${activeTagObj.color};"></span>` : Icons.tag(13)}
-          <span>${escapeHtml(activeTagObj ? (getLang() === 'vi' ? activeTagObj.vi : activeTagObj.en) : (getLang() === 'vi' ? 'Thẻ' : 'Tags'))}</span>
-        </button>
-        <button type="button" class="micro-btn accent" id="btn-strip-import">
-          ${Icons.upload(13)}
-          <span>${escapeHtml(t('qaImport'))}</span>
-        </button>
-      </div>
-    </div>
+    ${trail.length >= 2 ? `
+      <nav class="crumb-strip" aria-label="Path">
+        <button type="button" class="crumb-btn" data-crumb-id="">${escapeHtml(t('rootName'))}</button>
+        ${trail.map((node, idx) => `
+          <span class="crumb-sep">${Icons.chevronRight(12)}</span>
+          <button type="button" class="crumb-btn ${idx === trail.length - 1 ? 'active' : ''}" data-crumb-id="${node.id}">
+            ${escapeHtml(node.name)}
+          </button>
+        `).join('')}
+      </nav>
+    ` : ''}
 
     ${showTags ? `
       <div class="chip-strip">
@@ -399,11 +551,12 @@ function renderFilesTab(container) {
             <span>${escapeHtml(getLang() === 'vi' ? tg.vi : tg.en)}</span>
           </button>
         `).join('')}
+        <button type="button" class="chip chip-close" id="btn-close-tags" aria-label="${escapeHtml(t('close'))}">${Icons.close(12)}</button>
       </div>
     ` : ''}
 
     <div id="files-region">
-      ${items.length === 0 ? renderEmptyState() : renderItemsCollection(items)}
+      ${renderRegion(items, viewKey)}
     </div>
   `;
 
@@ -415,12 +568,10 @@ function renderFilesTab(container) {
     if (clearBtn) clearBtn.style.display = state.searchQuery ? '' : 'none';
     const region = document.getElementById('files-region');
     const updated = getVisibleFilesForBrowse();
-    const countEl = document.getElementById('files-count-label');
-    if (countEl) countEl.textContent = t('itemsCount', updated.length);
     if (region) {
-      region.innerHTML = updated.length === 0 ? renderEmptyState() : renderItemsCollection(updated);
+      region.innerHTML = renderRegion(updated, currentViewKey());
       bindItemEvents(region);
-      hydrateThumbnails(updated);
+      hydrateThumbnails(region);
     }
   });
   clearBtn?.addEventListener('click', () => {
@@ -437,21 +588,12 @@ function renderFilesTab(container) {
     render();
   });
 
-  // Context strip controls
   container.querySelectorAll('[data-crumb-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.currentFolderId = btn.dataset.crumbId || null;
       render();
     });
   });
-
-  container.querySelector('#btn-toggle-tags')?.addEventListener('click', () => {
-    state.tagsOpen = !state.tagsOpen;
-    if (!state.tagsOpen) state.tagFilter = null;
-    render();
-  });
-
-  container.querySelector('#btn-strip-import')?.addEventListener('click', () => triggerFileInput('input-files'));
 
   container.querySelectorAll('[data-tag-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -460,14 +602,20 @@ function renderFilesTab(container) {
       render();
     });
   });
+  container.querySelector('#btn-close-tags')?.addEventListener('click', () => {
+    state.tagsOpen = false;
+    state.tagFilter = null;
+    render();
+  });
 
   const region = container.querySelector('#files-region');
   bindItemEvents(region);
-  hydrateThumbnails(items);
+  hydrateThumbnails(region);
 }
 
 function renderEmptyState() {
   const isFiltered = Boolean(state.searchQuery || state.tagFilter);
+  const vaultEmpty = !state.allItems.some((i) => !i.trashed);
   return `
     <div class="empty-state">
       <div class="empty-icon">${isFiltered ? Icons.search(26) : Icons.folder(28)}</div>
@@ -475,60 +623,76 @@ function renderEmptyState() {
       <p class="empty-desc">${escapeHtml(isFiltered ? t('emptySearchDesc') : t('emptyFolderDesc'))}</p>
       ${!isFiltered ? `
         <div class="empty-actions">
-          <button type="button" class="pill-btn solid" data-empty-act="import">${Icons.upload(15)} ${escapeHtml(t('importFilesBtn'))}</button>
-          <button type="button" class="pill-btn" data-empty-act="photos">${Icons.image(15)} ${escapeHtml(t('qaPhotos'))}</button>
-          <button type="button" class="pill-btn subtle" data-empty-act="demo">${Icons.sparkles(15)} ${escapeHtml(t('loadDemoBtn'))}</button>
+          <button type="button" class="pill-btn solid" data-empty-act="add">${Icons.plus(15)} ${escapeHtml(L('Thêm tệp', 'Add files'))}</button>
+          ${vaultEmpty ? `<button type="button" class="pill-btn subtle" data-empty-act="demo">${Icons.sparkles(15)} ${escapeHtml(t('loadDemoBtn'))}</button>` : ''}
         </div>
       ` : ''}
     </div>
   `;
 }
 
-function renderItemsCollection(items) {
-  if (state.viewMode === 'grid3' || state.viewMode === 'grid2') {
-    const isGrid2 = state.viewMode === 'grid2';
-    return `
-      <div class="file-grid ${isGrid2 ? 'grid-2' : ''}">
-        ${items.map((item) => {
-          const cat = getFileCategory(item);
-          const selected = state.selectedIds.has(item.id);
-          const thumb = Thumbnails.getCachedThumbSync(item);
-          const subText = item.type === 'folder'
-            ? t('itemsCount', countFolderChildren(item.id))
-            : formatBytes(item.size);
-          return `
-            <div class="file-card ${selected ? 'selected' : ''}" data-item-id="${item.id}">
-              <div class="file-card-preview ${cat}">
-                ${state.selectMode ? `
-                  <div class="card-check-overlay">
-                    <span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>
-                  </div>
-                ` : `
-                  <button type="button" class="card-more-overlay" data-more-id="${item.id}" aria-label="Actions">
-                    ${Icons.more(14)}
-                  </button>
-                `}
-                <div data-thumb-id="${item.id}" data-thumb-kind="grid" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;position:relative;">
-                  ${renderThumbInner(item, cat, thumb, true)}
+function renderListFooter(items) {
+  const files = items.filter((i) => i.type === 'file');
+  const size = files.reduce((sum, f) => sum + (f.size || 0), 0);
+  return `
+    <div class="list-footer">
+      ${escapeHtml(t('itemsCount', items.length))}${files.length ? ` · ${escapeHtml(formatBytes(size))}` : ''}
+    </div>
+  `;
+}
+
+function renderItemsCollection(items, key = null) {
+  const mode = resolveView(items, key);
+  if (mode === 'media') return renderMediaLayout(items);
+  if (mode === 'grid3' || mode === 'grid2') return renderGrid(items, mode === 'grid2');
+  return renderList(items);
+}
+
+function renderGrid(items, isGrid2) {
+  const kind = isGrid2 ? 'grid2' : 'grid';
+  return `
+    <div class="file-grid ${isGrid2 ? 'grid-2' : ''}">
+      ${items.map((item) => {
+        const cat = getFileCategory(item);
+        const selected = state.selectedIds.has(item.id);
+        const thumb = Thumbnails.getCachedThumbSync(item);
+        const subText = item.type === 'folder'
+          ? t('itemsCount', countFolderChildren(item.id))
+          : formatBytes(item.size);
+        return `
+          <div class="file-card ${selected ? 'selected' : ''}" data-item-id="${item.id}">
+            <div class="file-card-preview ${cat}">
+              ${state.selectMode ? `
+                <div class="card-check-overlay">
+                  <span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>
                 </div>
-              </div>
-              <div class="file-card-body">
-                <div class="file-card-name">${escapeHtml(item.name)}</div>
-                <div class="file-card-meta">
-                  <span>${escapeHtml(subText)}</span>
-                  <span class="tag-dots">
-                    ${item.starred ? `<span class="star-badge">${Icons.star(10, true)}</span>` : ''}
-                    ${renderTagDots(item.tags)}
-                  </span>
-                </div>
+              ` : `
+                <button type="button" class="card-more-overlay" data-more-id="${item.id}" aria-label="Actions">
+                  ${Icons.more(14)}
+                </button>
+              `}
+              <div class="thumb-slot" ${thumbSlotAttrs(item, kind, thumb)}>
+                ${renderThumbInner(item, cat, thumb, kind)}
               </div>
             </div>
-          `;
-        }).join('')}
-      </div>
-    `;
-  }
+            <div class="file-card-body">
+              <div class="file-card-name">${escapeHtml(item.name)}</div>
+              <div class="file-card-meta">
+                <span>${escapeHtml(subText)}</span>
+                <span class="tag-dots">
+                  ${item.starred ? `<span class="star-badge">${Icons.star(10, true)}</span>` : ''}
+                  ${renderTagDots(item.tags)}
+                </span>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
 
+function renderList(items) {
   return `
     <div class="ios-card file-list">
       ${items.map((item) => {
@@ -544,8 +708,8 @@ function renderItemsCollection(items) {
         return `
           <div class="file-row ${selected ? 'selected' : ''}" data-item-id="${item.id}">
             ${state.selectMode ? `<span class="select-check ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>` : ''}
-            <div class="file-thumb ${cat}" data-thumb-id="${item.id}" data-thumb-kind="list">
-              ${renderThumbInner(item, cat, thumb, false)}
+            <div class="file-thumb ${cat}" ${thumbSlotAttrs(item, 'list', thumb)}>
+              ${renderThumbInner(item, cat, thumb, 'list')}
             </div>
             <div class="file-info">
               <div class="file-name-line">
@@ -572,6 +736,117 @@ function renderItemsCollection(items) {
   `;
 }
 
+// ---------- Media layout: folder rail + YouTube-style video feed + photo gallery ----------
+
+function renderSelectCheck(selected, extraClass = '') {
+  return `<span class="select-check ${extraClass} ${selected ? 'checked' : ''}">${selected ? Icons.check(12) : ''}</span>`;
+}
+
+function renderFolderChip(folder) {
+  const selected = state.selectedIds.has(folder.id);
+  return `
+    <div class="folder-chip ${selected ? 'selected' : ''}" data-item-id="${folder.id}">
+      ${state.selectMode ? renderSelectCheck(selected) : ''}
+      <span class="folder-chip-icon">${Icons.folder(18)}</span>
+      <span class="folder-chip-text">
+        <span class="folder-chip-name">${escapeHtml(folder.name)}</span>
+        <span class="folder-chip-meta">${escapeHtml(t('itemsCount', countFolderChildren(folder.id)))}</span>
+      </span>
+      ${!state.selectMode ? `<button type="button" class="folder-chip-more" data-more-id="${folder.id}" aria-label="Actions">${Icons.more(15)}</button>` : ''}
+    </div>
+  `;
+}
+
+function renderYtCard(video) {
+  const selected = state.selectedIds.has(video.id);
+  const thumb = Thumbnails.getCachedThumbSync(video);
+  return `
+    <article class="yt-card ${selected ? 'selected' : ''}" data-item-id="${video.id}">
+      <div class="yt-thumb video" ${thumbSlotAttrs(video, 'yt', thumb)}>
+        ${renderThumbInner(video, 'video', thumb, 'yt')}
+      </div>
+      ${state.selectMode ? renderSelectCheck(selected, 'yt-check') : ''}
+      <div class="yt-body">
+        <div class="yt-text">
+          <div class="yt-title">${escapeHtml(video.name)}</div>
+          <div class="yt-meta">
+            ${video.starred ? `<span class="star-badge">${Icons.star(11, true)}</span>` : ''}
+            <span>${escapeHtml(formatBytes(video.size))}</span>
+            <span>•</span>
+            <span>${escapeHtml(formatDate(video.updatedAt))}</span>
+            ${video.tags && video.tags.length ? `<span class="tag-dots">${renderTagDots(video.tags)}</span>` : ''}
+          </div>
+        </div>
+        ${!state.selectMode ? `<button type="button" class="yt-more" data-more-id="${video.id}" aria-label="Actions">${Icons.more(18)}</button>` : ''}
+      </div>
+    </article>
+  `;
+}
+
+function renderPhotoTile(photo) {
+  const selected = state.selectedIds.has(photo.id);
+  const thumb = Thumbnails.getCachedThumbSync(photo);
+  return `
+    <div class="photo-tile ${selected ? 'selected' : ''}" data-item-id="${photo.id}" role="button" aria-label="${escapeHtml(photo.name)}">
+      <div class="photo-thumb image" ${thumbSlotAttrs(photo, 'tile', thumb)}>
+        ${renderThumbInner(photo, 'image', thumb, 'tile')}
+      </div>
+      ${photo.starred ? `<span class="photo-star">${Icons.star(12, true)}</span>` : ''}
+      ${state.selectMode ? renderSelectCheck(selected, 'photo-check') : ''}
+    </div>
+  `;
+}
+
+function renderMediaLayout(items) {
+  const folders = [];
+  const videos = [];
+  const photos = [];
+  const others = [];
+  for (const it of items) {
+    const cat = getFileCategory(it);
+    if (it.type === 'folder') folders.push(it);
+    else if (cat === 'video') videos.push(it);
+    else if (cat === 'image') photos.push(it);
+    else others.push(it);
+  }
+  const sectionCount = [folders, videos, photos, others].filter((s) => s.length > 0).length;
+  const head = (label, n) => (sectionCount > 1 ? `
+    <div class="media-section-head">
+      <span>${escapeHtml(label)}</span>
+      <span class="media-section-count">${n}</span>
+    </div>
+  ` : '');
+
+  return `
+    <div class="media-layout">
+      ${folders.length ? `
+        <section class="media-section">
+          ${head(L('Thư mục', 'Folders'), folders.length)}
+          <div class="folder-rail">${folders.map(renderFolderChip).join('')}</div>
+        </section>
+      ` : ''}
+      ${videos.length ? `
+        <section class="media-section">
+          ${head('Video', videos.length)}
+          <div class="yt-feed">${videos.map(renderYtCard).join('')}</div>
+        </section>
+      ` : ''}
+      ${photos.length ? `
+        <section class="media-section">
+          ${head(L('Ảnh', 'Photos'), photos.length)}
+          <div class="photo-grid">${photos.map(renderPhotoTile).join('')}</div>
+        </section>
+      ` : ''}
+      ${others.length ? `
+        <section class="media-section">
+          ${head(L('Tệp khác', 'Other files'), others.length)}
+          ${renderList(others)}
+        </section>
+      ` : ''}
+    </div>
+  `;
+}
+
 function renderTagDots(tags = []) {
   return tags.map((tid) => {
     const tg = COLOR_TAGS.find((c) => c.id === tid);
@@ -579,24 +854,76 @@ function renderTagDots(tags = []) {
   }).join('');
 }
 
+// Long-press on any item enters multi-select with that item selected
+let suppressClickUntil = 0;
+
+function attachLongPress(el, onLongPress) {
+  let timer = null;
+  let sx = 0;
+  let sy = 0;
+  const cancel = () => clearTimeout(timer);
+  el.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.target.closest('[data-more-id]')) return;
+    sx = e.clientX;
+    sy = e.clientY;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      suppressClickUntil = Date.now() + 700;
+      try { navigator.vibrate?.(12); } catch {}
+      onLongPress();
+    }, 480);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (Math.hypot(e.clientX - sx, e.clientY - sy) > 10) cancel();
+  });
+  el.addEventListener('pointerup', cancel);
+  el.addEventListener('pointercancel', cancel);
+  el.addEventListener('pointerleave', cancel);
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+
+function collectSiblingIds(rootEl) {
+  const ids = [];
+  const seen = new Set();
+  rootEl.querySelectorAll('[data-item-id]').forEach((el) => {
+    const id = el.dataset.itemId;
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  });
+  return ids;
+}
+
+function openFile(item, { edit = false, siblings = null } = {}) {
+  if (!item || item.type !== 'file') return;
+  Viewer.openViewer(item, { edit, siblings });
+}
+
 function bindItemEvents(rootEl) {
   if (!rootEl) return;
-  rootEl.querySelector('[data-empty-act="import"]')?.addEventListener('click', () => triggerFileInput('input-files'));
-  rootEl.querySelector('[data-empty-act="photos"]')?.addEventListener('click', () => triggerFileInput('input-media'));
+  rootEl.querySelector('[data-empty-act="add"]')?.addEventListener('click', openAddActionSheet);
   rootEl.querySelector('[data-empty-act="demo"]')?.addEventListener('click', handleLoadDemo);
 
   rootEl.querySelectorAll('[data-more-id]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const item = state.allItems.find((i) => i.id === btn.dataset.moreId);
+      const item = state.itemsById.get(btn.dataset.moreId);
       if (item) openItemActionSheet(item);
     });
   });
 
   rootEl.querySelectorAll('[data-item-id]').forEach((row) => {
+    const id = row.dataset.itemId;
+
+    if (!state.selectMode) {
+      attachLongPress(row, () => enterSelectMode(id));
+    }
+
     row.addEventListener('click', () => {
-      const id = row.dataset.itemId;
-      const item = state.allItems.find((i) => i.id === id);
+      if (Date.now() < suppressClickUntil) return;
+      const item = state.itemsById.get(id);
       if (!item) return;
 
       if (state.selectMode) {
@@ -613,8 +940,9 @@ function bindItemEvents(rootEl) {
         state.tagFilter = null;
         state.currentFolderId = item.id;
         render();
+        window.scrollTo({ top: 0, behavior: 'instant' });
       } else {
-        openItemPreview(item);
+        openFile(item, { siblings: collectSiblingIds(rootEl) });
       }
     });
   });
@@ -627,13 +955,14 @@ function renderRecentTab(container) {
 
   let bodyHtml = '';
   let listToBind = [];
+  const viewKey = currentViewKey();
 
   if (state.recentSegment === 'recent') {
     listToBind = [...activeFiles].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 60);
-    bodyHtml = listToBind.length ? renderItemsCollection(listToBind) : renderEmptyState();
+    bodyHtml = listToBind.length ? renderItemsCollection(listToBind, viewKey) : renderEmptyState();
   } else if (state.recentSegment === 'starred') {
     listToBind = activeAll.filter((i) => i.starred).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    bodyHtml = listToBind.length ? renderItemsCollection(listToBind) : `
+    bodyHtml = listToBind.length ? renderItemsCollection(listToBind, viewKey) : `
       <div class="empty-state">
         <div class="empty-icon">${Icons.star(26)}</div>
         <h3 class="empty-title">${escapeHtml(getLang() === 'vi' ? 'Chưa có mục gắn sao' : 'No Starred Items')}</h3>
@@ -669,7 +998,7 @@ function renderRecentTab(container) {
           <button type="button" class="pill-btn subtle" id="btn-cat-back">${Icons.chevronLeft(15)} ${escapeHtml(catMeta?.label || '')}</button>
           <span class="list-meta">${escapeHtml(t('itemsCount', listToBind.length))}</span>
         </div>
-        ${listToBind.length ? renderItemsCollection(listToBind) : renderEmptyState()}
+        ${listToBind.length ? renderItemsCollection(listToBind, viewKey) : renderEmptyState()}
       `;
     } else {
       bodyHtml = `
@@ -721,8 +1050,9 @@ function renderRecentTab(container) {
     render();
   });
 
+  state.recentList = listToBind;
   bindItemEvents(container.querySelector('#recent-body'));
-  hydrateThumbnails(listToBind);
+  hydrateThumbnails(container);
 }
 
 // ---------- TAB 3: POWER TOOLS & STORAGE ----------
@@ -842,7 +1172,7 @@ function renderToolsTab(container) {
     openBatchRenameSheet(candidates.length ? candidates : state.allItems.filter((i) => !i.trashed));
   });
   container.querySelector('#tool-image-opt').addEventListener('click', openImagePickerForOptimizer);
-  container.querySelector('#tool-editor').addEventListener('click', () => openTextEditorSheet(null));
+  container.querySelector('#tool-editor').addEventListener('click', handleCreateNote);
   container.querySelector('#tool-backup-zip').addEventListener('click', handleFullBackupZip);
 }
 
@@ -929,7 +1259,7 @@ function renderManageTab(container) {
     <div class="info-callout">
       ${t('iosNoteHtml')}
       <div style="margin-top:6px;font-size:11.5px;opacity:0.85;">
-        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.1
+        FilesHelper PWA • <strong>fileshelper.github.io</strong> • v1.2
       </div>
     </div>
   `;
@@ -1076,8 +1406,11 @@ function triggerFileInput(id) {
   }
 }
 
+// The single "+" entry point for everything that adds content to the current folder
 function openAddActionSheet() {
-  openActionSheet(t('qaImport'), [
+  const folder = state.currentFolderId ? state.itemsById.get(state.currentFolderId) : null;
+  const where = folder?.name || t('rootName');
+  openActionSheet(L(`Thêm vào "${where}"`, `Add to "${where}"`), [
     [
       { label: t('importFilesBtn'), icon: Icons.upload(18), onClick: () => triggerFileInput('input-files') },
       { label: t('qaPhotos'), icon: Icons.image(18), onClick: () => triggerFileInput('input-media') },
@@ -1085,33 +1418,30 @@ function openAddActionSheet() {
     ],
     [
       { label: t('qaFolder'), icon: Icons.folderPlus(18), onClick: handleCreateFolder },
-      { label: t('qaNote') + ' (.md / .txt / .json)', icon: Icons.notePlus(18), onClick: () => openTextEditorSheet(null) },
+      { label: t('qaNote') + ' (.md / .txt / .json)', icon: Icons.notePlus(18), onClick: handleCreateNote },
     ],
   ]);
 }
 
-function openSortSheet() {
-  const opts = [
-    { id: 'date', label: t('sortDate') },
-    { id: 'name', label: t('sortName') },
-    { id: 'size', label: t('sortSize') },
-    { id: 'type', label: t('sortType') },
-  ];
-  openActionSheet(
-    getLang() === 'vi' ? 'Sắp xếp theo' : 'Sort By',
-    [opts.map((o) => ({
-      label: o.label + (state.sortBy === o.id ? ' ✓' : ''),
-      icon: Icons.sort(17),
-      onClick: () => {
-        state.sortBy = o.id;
-        try { localStorage.setItem('fh_sort', o.id); } catch {}
-        render();
-      },
-    }))]
-  );
+async function handleCreateNote() {
+  const name = await openPromptSheet({
+    title: t('qaNote'),
+    label: L('Tên tệp (ví dụ: note.md, data.json, script.txt)', 'File name (e.g. note.md, data.json, script.txt)'),
+    value: `Ghi-chu-${new Date().toISOString().slice(0, 10)}.md`,
+    confirmText: t('create'),
+  });
+  if (!name) return;
+  const finalName = getExtension(name) ? name : `${name}.md`;
+  try {
+    const created = await Storage.createTextFile(finalName, '', state.currentFolderId);
+    await refreshData();
+    openFile(state.itemsById.get(created.id) || created, { edit: true });
+  } catch (err) {
+    showToast(err.message || 'Create failed', 'error');
+  }
 }
 
-function openItemActionSheet(item) {
+function openItemActionSheet(item, { inViewer = false } = {}) {
   const cat = getFileCategory(item);
   const isZip = getExtension(item.name) === 'zip';
   const isImg = cat === 'image';
@@ -1119,12 +1449,14 @@ function openItemActionSheet(item) {
 
   const primaryGroup = [];
   if (item.type === 'file') {
-    primaryGroup.push({ label: t('actOpen'), icon: Icons.eye(18), onClick: () => openItemPreview(item) });
-    if (editable) {
-      primaryGroup.push({ label: t('actEdit'), icon: Icons.edit(18), onClick: () => openTextEditorSheet(item) });
-    }
-    if (isZip) {
-      primaryGroup.push({ label: t('actInspectZip'), icon: Icons.archive(18), onClick: () => openZipInspectorSheet(item) });
+    if (!inViewer) {
+      primaryGroup.push({ label: t('actOpen'), icon: Icons.eye(18), onClick: () => openFile(item) });
+      if (editable) {
+        primaryGroup.push({ label: t('actEdit'), icon: Icons.edit(18), onClick: () => openFile(item, { edit: true }) });
+      }
+      if (isZip) {
+        primaryGroup.push({ label: t('actInspectZip'), icon: Icons.archive(18), onClick: () => openFile(item) });
+      }
     }
     if (isImg) {
       primaryGroup.push({ label: t('actOptimizeImg'), icon: Icons.sparkles(18), onClick: () => openImageOptimizerSheet(item) });
@@ -1265,310 +1597,8 @@ async function handleLoadDemo() {
   await refreshData();
 }
 
-// ==========================================================================
-// Preview / Quick Look Modal (With Native Multi-Page PDF Canvas Viewer!)
-// ==========================================================================
-
-async function openItemPreview(item) {
-  const cat = getFileCategory(item);
-  if (getExtension(item.name) === 'zip') {
-    openZipInspectorSheet(item);
-    return;
-  }
-  if (isEditableText(item)) {
-    openTextEditorSheet(item);
-    return;
-  }
-
-  const blob = await Storage.getBlob(item);
-  if (!blob) {
-    showToast('File data unavailable', 'error');
-    return;
-  }
-  const url = URL.createObjectURL(blob);
-  let cleanupPdf = null;
-
-  let stageHtml = '';
-  if (cat === 'image') {
-    stageHtml = `<div class="preview-stage"><img src="${url}" alt="${escapeHtml(item.name)}" /></div>`;
-  } else if (cat === 'video') {
-    stageHtml = `
-      <div class="preview-stage"><video id="fh-media-el" src="${url}" controls playsinline></video></div>
-      <div class="speed-row" style="justify-content:center;margin-bottom:10px;">
-        ${[0.75, 1, 1.25, 1.5, 2].map((sp) => `<button type="button" class="mini-btn ${sp === 1 ? 'active' : ''}" data-speed="${sp}">${sp}x</button>`).join('')}
-      </div>
-    `;
-  } else if (cat === 'audio') {
-    stageHtml = `
-      <div class="preview-stage">
-        <div class="preview-audio-box">
-          <div class="file-thumb audio" style="width:64px;height:64px;border-radius:16px;">${Icons.audio(32)}</div>
-          <audio id="fh-media-el" src="${url}" controls></audio>
-          <div class="speed-row">
-            ${[0.75, 1, 1.25, 1.5, 2].map((sp) => `<button type="button" class="mini-btn ${sp === 1 ? 'active' : ''}" data-speed="${sp}">${sp}x</button>`).join('')}
-          </div>
-        </div>
-      </div>
-    `;
-  } else if (cat === 'pdf') {
-    stageHtml = `
-      <div class="pdf-viewer-stage" id="fh-pdf-stage">
-        <div style="padding:36px 16px;color:var(--text-secondary);font-size:13.5px;">
-          ${escapeHtml(getLang() === 'vi' ? 'Đang kết xuất trang PDF...' : 'Rendering PDF pages...')}
-        </div>
-      </div>
-    `;
-  } else {
-    stageHtml = `
-      <div class="preview-stage" style="flex-direction:column;gap:10px;padding:28px;">
-        <div class="file-thumb ${cat}" style="width:60px;height:60px;border-radius:15px;">${categoryIcon(cat, 30)}</div>
-        <div style="font-weight:600;color:var(--text-secondary);">${escapeHtml(item.mimeType || 'Binary File')}</div>
-      </div>
-    `;
-  }
-
-  openSheet({
-    title: item.name,
-    large: true,
-    bodyHtml: `
-      ${stageHtml}
-      <div class="meta-grid">
-        <div class="meta-box"><div class="meta-k">${escapeHtml(t('sortSize'))}</div><div class="meta-v">${escapeHtml(formatBytes(item.size))}</div></div>
-        <div class="meta-box"><div class="meta-k">${escapeHtml(cat === 'pdf' ? (getLang() === 'vi' ? 'Số trang' : 'Pages') : 'MIME')}</div><div class="meta-v" id="prev-meta-right">${escapeHtml(item.mimeType || '—')}</div></div>
-      </div>
-    `,
-    footerHtml: `
-      ${cat === 'image' ? `<button type="button" class="btn btn-secondary" id="prev-opt">${Icons.sparkles(16)} ${escapeHtml(getLang() === 'vi' ? 'Nén ảnh' : 'Optimize')}</button>` : ''}
-      <button type="button" class="btn btn-primary" id="prev-share">${Icons.share(16)} ${escapeHtml(t('actShare'))}</button>
-    `,
-    onClose: () => {
-      if (typeof cleanupPdf === 'function') cleanupPdf();
-      URL.revokeObjectURL(url);
-    },
-    onMount(backdrop, close) {
-      backdrop.querySelectorAll('[data-speed]').forEach((b) => {
-        b.addEventListener('click', () => {
-          const media = backdrop.querySelector('#fh-media-el');
-          if (media) media.playbackRate = Number(b.dataset.speed);
-          backdrop.querySelectorAll('[data-speed]').forEach((x) => x.classList.remove('active'));
-          b.classList.add('active');
-        });
-      });
-      backdrop.querySelector('#prev-share')?.addEventListener('click', () => handleShareItems([item]));
-      backdrop.querySelector('#prev-opt')?.addEventListener('click', () => {
-        close();
-        setTimeout(() => openImageOptimizerSheet(item), 120);
-      });
-
-      if (cat === 'pdf') {
-        const pdfStage = backdrop.querySelector('#fh-pdf-stage');
-        const pageMeta = backdrop.querySelector('#prev-meta-right');
-        Thumbnails.renderPdfViewer(blob, pdfStage, pageMeta)
-          .then((fn) => { cleanupPdf = fn; })
-          .catch(() => {
-            pdfStage.innerHTML = `<iframe src="${url}" style="width:100%;height:60dvh;border:none;background:#fff;" title="${escapeHtml(item.name)}"></iframe>`;
-          });
-      }
-    },
-  });
-}
-
-// ==========================================================================
-// Inline Text / Markdown / JSON Editor
-// ==========================================================================
-
-async function openTextEditorSheet(existingItem) {
-  let content = '';
-  if (existingItem) {
-    const blob = await Storage.getBlob(existingItem);
-    content = blob ? await blob.text() : '';
-  }
-
-  const defaultName = existingItem ? existingItem.name : `Ghi-chu-${new Date().toISOString().slice(0, 10)}.md`;
-  let previewMode = existingItem && getExtension(existingItem.name) === 'md';
-
-  openSheet({
-    title: existingItem ? existingItem.name : t('qaNote'),
-    large: true,
-    bodyHtml: `
-      ${!existingItem ? `
-        <div class="field-group">
-          <label class="field-label" for="ed-filename">${escapeHtml(getLang() === 'vi' ? 'Tên tệp (ví dụ: note.md, data.json, script.txt)' : 'Filename (e.g. note.md, data.json, script.txt)')}</label>
-          <input id="ed-filename" class="field-input" type="text" value="${escapeHtml(defaultName)}" autocomplete="off" autocorrect="off" />
-        </div>
-      ` : ''}
-
-      <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
-        <button type="button" class="mini-btn ${!previewMode ? 'active' : ''}" id="ed-tab-edit">${escapeHtml(getLang() === 'vi' ? 'Soạn thảo' : 'Edit')}</button>
-        <button type="button" class="mini-btn ${previewMode ? 'active' : ''}" id="ed-tab-md">Markdown Preview</button>
-        <button type="button" class="mini-btn" id="ed-btn-json">{ } Format JSON</button>
-        <span id="ed-counter" style="margin-left:auto;font-size:11.5px;color:var(--text-tertiary);align-self:center;"></span>
-      </div>
-
-      <textarea id="ed-textarea" class="field-textarea" style="${previewMode ? 'display:none;' : ''}" spellcheck="false">${escapeHtml(content)}</textarea>
-      <div id="ed-md-view" class="markdown-preview" style="${previewMode ? '' : 'display:none;'}"></div>
-    `,
-    footerHtml: `
-      ${existingItem ? `<button type="button" class="btn btn-secondary" id="ed-share">${Icons.share(16)} ${escapeHtml(t('selShare'))}</button>` : ''}
-      <button type="button" class="btn btn-primary" id="ed-save">${escapeHtml(t('save'))}</button>
-    `,
-    onMount(backdrop, close) {
-      const ta = backdrop.querySelector('#ed-textarea');
-      const mdView = backdrop.querySelector('#ed-md-view');
-      const counter = backdrop.querySelector('#ed-counter');
-      const btnEdit = backdrop.querySelector('#ed-tab-edit');
-      const btnMd = backdrop.querySelector('#ed-tab-md');
-
-      const updateMeta = () => {
-        const lines = ta.value ? ta.value.split('\n').length : 0;
-        counter.textContent = `${lines} ln • ${ta.value.length} ch`;
-      };
-      const syncMode = () => {
-        ta.style.display = previewMode ? 'none' : '';
-        mdView.style.display = previewMode ? '' : 'none';
-        btnEdit.classList.toggle('active', !previewMode);
-        btnMd.classList.toggle('active', previewMode);
-        if (previewMode) mdView.innerHTML = renderMarkdownSafe(ta.value);
-      };
-      ta.addEventListener('input', updateMeta);
-      updateMeta();
-      syncMode();
-
-      btnEdit.addEventListener('click', () => { previewMode = false; syncMode(); ta.focus(); });
-      btnMd.addEventListener('click', () => { previewMode = true; syncMode(); });
-
-      backdrop.querySelector('#ed-btn-json').addEventListener('click', () => {
-        try {
-          const parsed = JSON.parse(ta.value);
-          ta.value = JSON.stringify(parsed, null, 2);
-          previewMode = false;
-          syncMode();
-          updateMeta();
-          showToast('JSON formatted ✓', 'success');
-        } catch (err) {
-          showToast(`JSON Error: ${err.message}`, 'error');
-        }
-      });
-
-      backdrop.querySelector('#ed-share')?.addEventListener('click', () => handleShareItems([existingItem]));
-
-      backdrop.querySelector('#ed-save').addEventListener('click', async () => {
-        if (existingItem) {
-          await Storage.updateFileContent(existingItem.id, ta.value);
-        } else {
-          const fname = (backdrop.querySelector('#ed-filename')?.value || '').trim() || defaultName;
-          await Storage.createTextFile(fname, ta.value, state.currentFolderId);
-        }
-        showToast(t('toastFileSaved'), 'success');
-        close();
-        await refreshData();
-      });
-    },
-  });
-}
-
-// ==========================================================================
-// ZIP Inspector & Selective Extractor
-// ==========================================================================
-
-async function openZipInspectorSheet(item) {
-  const blob = await Storage.getBlob(item);
-  if (!blob) return;
-  let parsed;
-  try {
-    parsed = await parseZip(blob);
-  } catch (err) {
-    showToast(err.message || 'Cannot read ZIP', 'error');
-    return;
-  }
-  const files = parsed.entries.filter((e) => !e.isDir);
-
-  openSheet({
-    title: `ZIP: ${item.name}`,
-    large: true,
-    bodyHtml: `
-      <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:8px;">
-        ${escapeHtml(t('itemsCount', files.length))} • ${escapeHtml(formatBytes(item.size))}
-      </div>
-      <div class="ios-card">
-        ${files.length === 0 ? `<div style="padding:16px;text-align:center;color:var(--text-secondary);">Empty archive</div>` : files.map((entry, idx) => `
-          <div class="file-row" style="min-height:48px;">
-            <div class="file-info">
-              <div class="file-name" style="font-size:13.5px;">${escapeHtml(entry.path)}</div>
-              <div class="file-sub">${escapeHtml(formatBytes(entry.uncompressedSize))} (${entry.method === 8 ? 'DEFLATE' : 'STORE'})</div>
-            </div>
-            <button type="button" class="pill-btn" data-extract-idx="${idx}" style="height:28px;font-size:11.5px;">
-              ${escapeHtml(getLang() === 'vi' ? 'Giải nén' : 'Extract')}
-            </button>
-          </div>
-        `).join('')}
-      </div>
-    `,
-    footerHtml: `
-      <button type="button" class="btn btn-secondary" id="zip-share">${Icons.share(16)} ${escapeHtml(t('selShare'))}</button>
-      <button type="button" class="btn btn-primary" id="zip-extract-all">${escapeHtml(getLang() === 'vi' ? 'Giải nén tất cả' : 'Extract All')}</button>
-    `,
-    onMount(backdrop, close) {
-      backdrop.querySelector('#zip-share').addEventListener('click', () => handleShareItems([item]));
-
-      backdrop.querySelectorAll('[data-extract-idx]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const entry = files[Number(btn.dataset.extractIdx)];
-          try {
-            const raw = await extractZipEntry(parsed, entry);
-            const baseName = entry.path.split('/').pop() || 'extracted';
-            await Storage.saveFileBlob({
-              name: baseName,
-              blob: new Blob([raw], { type: Storage.guessMime(baseName) }),
-              parentId: item.parentId ?? state.currentFolderId,
-            });
-            showToast(t('toastExtracted', 1), 'success');
-            await refreshData();
-          } catch (err) {
-            showToast(err.message || 'Extract failed', 'error');
-          }
-        });
-      });
-
-      backdrop.querySelector('#zip-extract-all').addEventListener('click', async () => {
-        try {
-          const folderName = splitFilename(item.name).base || 'Extracted';
-          const rootFolder = await Storage.createFolder(folderName, item.parentId ?? state.currentFolderId);
-          const subMap = new Map();
-          let count = 0;
-
-          for (const entry of files) {
-            const parts = entry.path.split('/').filter(Boolean);
-            const filename = parts.pop();
-            if (!filename) continue;
-            let parentId = rootFolder.id;
-            let accPath = '';
-            for (const dirName of parts) {
-              accPath += '/' + dirName;
-              if (!subMap.has(accPath)) {
-                const sub = await Storage.createFolder(dirName, parentId);
-                subMap.set(accPath, sub.id);
-              }
-              parentId = subMap.get(accPath);
-            }
-            const raw = await extractZipEntry(parsed, entry);
-            await Storage.saveFileBlob({
-              name: filename,
-              blob: new Blob([raw], { type: Storage.guessMime(filename) }),
-              parentId,
-            });
-            count++;
-          }
-          showToast(t('toastExtracted', count), 'success');
-          close();
-          await refreshData();
-        } catch (err) {
-          showToast(err.message || 'Extract failed', 'error');
-        }
-      });
-    },
-  });
-}
+// Opening files (images, video, audio, PDF, text editor, ZIP inspector) now lives in
+// js/viewer.js as a full page with its own history entry instead of a popup sheet.
 
 // ==========================================================================
 // Batch Rename Sheet (Live Preview)
@@ -1755,7 +1785,7 @@ function openLargeFilesSheet() {
           const thumb = Thumbnails.getCachedThumbSync(f);
           return `
             <div class="file-row" data-big-open="${f.id}">
-              <div class="file-thumb ${cat}" data-thumb-id="${f.id}" data-thumb-kind="list">${renderThumbInner(f, cat, thumb, false)}</div>
+              <div class="file-thumb ${cat}" ${thumbSlotAttrs(f, 'list', thumb)}>${renderThumbInner(f, cat, thumb, 'list')}</div>
               <div class="file-info">
                 <div class="file-name">${escapeHtml(f.name)}</div>
                 <div class="file-sub"><strong>${escapeHtml(formatBytes(f.size))}</strong> • ${escapeHtml(formatDate(f.updatedAt))}</div>
@@ -1765,12 +1795,12 @@ function openLargeFilesSheet() {
           `;
         }).join('')}</div>`,
     onMount(backdrop, close) {
-      hydrateThumbnails(biggest);
+      hydrateThumbnails(backdrop);
       backdrop.querySelectorAll('[data-big-open]').forEach((row) => {
         row.addEventListener('click', (e) => {
           if (e.target.closest('[data-big-trash]')) return;
           const item = state.allItems.find((i) => i.id === row.dataset.bigOpen);
-          if (item) { close(); setTimeout(() => openItemPreview(item), 120); }
+          if (item) { close(); setTimeout(() => openFile(item, { siblings: biggest.map((b) => b.id) }), 120); }
         });
       });
       backdrop.querySelectorAll('[data-big-trash]').forEach((b) => {
@@ -1804,7 +1834,7 @@ function openImagePickerForOptimizer() {
           return `
             <button type="button" class="setting-row" data-pick-img="${img.id}">
               <div class="setting-left">
-                <div class="file-thumb image" data-thumb-id="${img.id}" data-thumb-kind="list">${renderThumbInner(img, 'image', thumb, false)}</div>
+                <div class="file-thumb image" ${thumbSlotAttrs(img, 'list', thumb)}>${renderThumbInner(img, 'image', thumb, 'list')}</div>
                 <div>
                   <div class="setting-title">${escapeHtml(img.name)}</div>
                   <div class="setting-sub">${escapeHtml(formatBytes(img.size))}</div>
@@ -1817,7 +1847,7 @@ function openImagePickerForOptimizer() {
       </div>
     `,
     onMount(backdrop, close) {
-      hydrateThumbnails(images);
+      hydrateThumbnails(backdrop);
       backdrop.querySelectorAll('[data-pick-img]').forEach((b) => {
         b.addEventListener('click', () => {
           const item = images.find((x) => x.id === b.dataset.pickImg);
@@ -2098,11 +2128,38 @@ async function registerServiceWorker() {
   }
 }
 
+function setupViewer() {
+  Viewer.initViewer({
+    getItem: (id) => state.itemsById.get(id) || null,
+    // Default "next / previous" list when a file is opened from a deep link
+    getSiblingIds: (item) => sortItems(
+      state.allItems.filter((i) => !i.trashed && (i.parentId ?? null) === (item.parentId ?? null))
+    ).map((i) => i.id),
+    renderThumb: (item, kind) => {
+      const thumb = Thumbnails.getCachedThumbSync(item);
+      return { html: renderThumbInner(item, getFileCategory(item), thumb, kind), ready: Boolean(thumb) };
+    },
+    hydrateThumbs: (el) => hydrateThumbnails(el),
+    openActions: (item) => openItemActionSheet(item, { inViewer: true }),
+    openInfo: (item) => openItemInfoSheet(item),
+    share: (items, forceDownload = false) => handleShareItems(items, forceDownload),
+    toggleStar: (item) => handleToggleStar(item),
+    trash: async (item) => {
+      await Storage.trashItems([item.id]);
+      showToast(t('toastTrashed', 1), 'success');
+      await refreshData();
+    },
+    refresh: () => refreshData(),
+  });
+}
+
 async function boot() {
   document.documentElement.lang = getLang();
   await Storage.initStorage();
   setupInputsAndDrop();
+  setupViewer();
   await refreshData();
+  Viewer.restoreFromLocation();
   registerServiceWorker();
 }
 

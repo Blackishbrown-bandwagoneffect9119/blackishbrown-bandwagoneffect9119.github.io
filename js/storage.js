@@ -140,13 +140,16 @@ async function runTx(storeName, mode, operation) {
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
-      // iOS Safari often closes IDB connections when returning from native pickers or background
+      // iOS Safari often closes IDB connections when returning from native pickers or background.
+      // Cached OPFS directory handles can also go stale after the storage process restarts.
       resetDB();
+      opfsDirPromise = null;
     }
   });
 }
 
-async function getOpfsDir() {
+async function getOpfsDir(forceFresh = false) {
+  if (forceFresh) opfsDirPromise = null;
   if (opfsDirPromise === null) {
     opfsDirPromise = (async () => {
       try {
@@ -194,23 +197,61 @@ async function writeBlob(id, blob) {
   return 'idb';
 }
 
-async function readBlob(item) {
-  if (!item || item.type === 'folder') return null;
-  if (item.storageKind === 'opfs') {
-    const opfs = await getOpfsDir();
-    if (opfs) {
-      try {
-        const fh = await opfs.getFileHandle(item.id);
-        const file = await fh.getFile();
-        return new Blob([file], { type: item.mimeType || file.type || 'application/octet-stream' });
-      } catch {
-        // Check IDB fallback just in case
-      }
+async function readOpfsFile(id) {
+  // iOS can invalidate a cached OPFS directory handle after the app was backgrounded.
+  // The old code then silently fell back to an empty IndexedDB slot and reported
+  // "File data unavailable". Retry once with a freshly acquired root handle.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const dir = await getOpfsDir(attempt > 0);
+    if (!dir) return null;
+    try {
+      const fh = await dir.getFileHandle(id);
+      return await fh.getFile();
+    } catch {
+      // retry with a fresh handle
     }
   }
-  const rec = await runTx(STORE_BLOBS, 'readonly', (store) => store.get(item.id));
-  if (!rec || !rec.blob) return null;
-  return rec.blob;
+  return null;
+}
+
+async function readIdbBlob(id, mimeType) {
+  const rec = await runTx(STORE_BLOBS, 'readonly', (store) => store.get(id));
+  if (!rec) return null;
+  const raw = rec.blob ?? rec.data ?? rec.buffer ?? rec.file ?? null;
+  if (!raw) return null;
+  if (raw instanceof Blob) return raw;
+  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+    return new Blob([raw], { type: mimeType || 'application/octet-stream' });
+  }
+  return null;
+}
+
+async function readBlob(item) {
+  if (!item || item.type === 'folder') return null;
+  const type = item.mimeType || 'application/octet-stream';
+
+  const fromOpfs = async () => {
+    const file = await readOpfsFile(item.id);
+    if (!file) return null;
+    // An empty leftover file (from an aborted OPFS write) must not mask real data
+    if (item.size > 0 && file.size === 0) return null;
+    return new Blob([file], { type: item.mimeType || file.type || 'application/octet-stream' });
+  };
+  const fromIdb = () => readIdbBlob(item.id, type);
+
+  // Read the recorded location first, then the other one in case metadata is out of sync
+  const order = item.storageKind === 'opfs' ? [fromOpfs, fromIdb] : [fromIdb, fromOpfs];
+  let lastErr = null;
+  for (const read of order) {
+    try {
+      const blob = await read();
+      if (blob) return blob;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  return null;
 }
 
 async function deleteBlob(item) {

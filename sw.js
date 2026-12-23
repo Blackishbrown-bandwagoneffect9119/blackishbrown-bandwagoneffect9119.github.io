@@ -2,7 +2,7 @@
 // FilesHelper — Offline-First PWA Service Worker
 // ==========================================================================
 
-const CACHE_NAME = 'fileshelper-v1.1.1';
+const CACHE_NAME = 'fileshelper-v1.2.0';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -16,6 +16,7 @@ const PRECACHE_ASSETS = [
   './js/thumbnails.js',
   './js/tools.js',
   './js/ui.js',
+  './js/viewer.js',
   './js/app.js',
   './vendor/pdfjs/pdf.min.mjs',
   './vendor/pdfjs/pdf.worker.min.mjs',

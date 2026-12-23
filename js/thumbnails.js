@@ -1,18 +1,18 @@
 // ==========================================================================
 // FilesHelper — Persistent Thumbnail Engine (Images, Videos, PDFs)
-// Optimized for iOS Safari memory limits & instant offline caching
+// Real image previews and real video frames, cached on-device in IndexedDB.
 // ==========================================================================
 
 import { getFileCategory } from './i18n.js';
 import * as Storage from './storage.js';
 
-const MAX_THUMB_EDGE = 420;
-const MAX_CONCURRENT = 2;
+// v2: larger thumbnails (YouTube-style 16:9 cards need ~720px) and ArrayBuffer storage
+const THUMB_VERSION = 2;
+const MAX_EDGE = { image: 540, video: 720, pdf: 480 };
 
 const memoryCache = new Map(); // id -> { updatedAt, url, width, height, duration, pageCount }
 const inflight = new Map();    // id -> Promise
-const queue = [];
-let activeWorkers = 0;
+const failed = new Map();      // id -> updatedAt (skip repeated failing work in this session)
 
 let pdfjsPromise = null;
 
@@ -23,7 +23,10 @@ async function loadPdfJs() {
       const workerUrl = new URL('../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
       pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
       return pdfjs;
-    })();
+    })().catch((err) => {
+      pdfjsPromise = null;
+      throw err;
+    });
   }
   return pdfjsPromise;
 }
@@ -48,12 +51,14 @@ export function clearMemoryThumbCache(id = null) {
     const entry = memoryCache.get(id);
     if (entry?.url) URL.revokeObjectURL(entry.url);
     memoryCache.delete(id);
+    failed.delete(id);
     return;
   }
   memoryCache.forEach((entry) => {
     if (entry?.url) URL.revokeObjectURL(entry.url);
   });
   memoryCache.clear();
+  failed.clear();
 }
 
 export function formatDuration(seconds) {
@@ -68,28 +73,36 @@ export function formatDuration(seconds) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-function enqueue(fn) {
-  return new Promise((resolve, reject) => {
+// --------------------------------------------------------------------------
+// Concurrency-limited job queues (iOS has few hardware video decoders)
+// --------------------------------------------------------------------------
+
+function createQueue(limit) {
+  const queue = [];
+  let active = 0;
+  const pump = () => {
+    while (active < limit && queue.length > 0) {
+      const job = queue.shift();
+      active++;
+      Promise.resolve()
+        .then(job.fn)
+        .then(job.resolve, job.reject)
+        .finally(() => {
+          active--;
+          pump();
+        });
+    }
+  };
+  return (fn) => new Promise((resolve, reject) => {
     queue.push({ fn, resolve, reject });
-    pumpQueue();
+    pump();
   });
 }
 
-function pumpQueue() {
-  while (activeWorkers < MAX_CONCURRENT && queue.length > 0) {
-    const job = queue.shift();
-    activeWorkers++;
-    Promise.resolve()
-      .then(job.fn)
-      .then(job.resolve, job.reject)
-      .finally(() => {
-        activeWorkers--;
-        pumpQueue();
-      });
-  }
-}
+const runStillJob = createQueue(2);
+const runVideoJob = createQueue(1);
 
-function canvasToJpegBlob(canvas, quality = 0.80) {
+function canvasToJpegBlob(canvas, quality = 0.8) {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       (b) => (b ? resolve(b) : reject(new Error('Canvas encode failed'))),
@@ -99,40 +112,140 @@ function canvasToJpegBlob(canvas, quality = 0.80) {
   });
 }
 
+function fitSize(w, h, maxEdge) {
+  const scale = Math.min(1, maxEdge / Math.max(w, h));
+  return { w: Math.max(1, Math.round(w * scale)), h: Math.max(1, Math.round(h * scale)) };
+}
+
+// --------------------------------------------------------------------------
+// Images
+// --------------------------------------------------------------------------
+
 async function generateImageThumb(blob, mimeType = '') {
+  const type = (mimeType || blob.type || '').toLowerCase();
   // Keep crisp SVG vectors directly without rasterizing
-  if (mimeType === 'image/svg+xml' || blob.type === 'image/svg+xml') {
+  if (type.includes('svg')) {
     return { blob, width: 0, height: 0 };
   }
 
   const url = URL.createObjectURL(blob);
   try {
-    const img = await new Promise((resolve, reject) => {
-      const el = new Image();
-      el.decoding = 'async';
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Image decode failed'));
-      el.src = url;
+    const img = new Image();
+    img.decoding = 'async';
+    await new Promise((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('Image decode failed'));
+      img.src = url;
     });
 
-    const nw = img.naturalWidth || img.width || 400;
-    const nh = img.naturalHeight || img.height || 400;
-    const scale = Math.min(1, MAX_THUMB_EDGE / Math.max(nw, nh));
-    const tw = Math.max(1, Math.round(nw * scale));
-    const th = Math.max(1, Math.round(nh * scale));
+    const nw = img.naturalWidth || img.width;
+    const nh = img.naturalHeight || img.height;
+    if (!nw || !nh) throw new Error('Image has no dimensions');
+    const { w, h } = fitSize(nw, nh, MAX_EDGE.image);
 
     const canvas = document.createElement('canvas');
-    canvas.width = tw;
-    canvas.height = th;
+    canvas.width = w;
+    canvas.height = h;
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, tw, th);
-    ctx.drawImage(img, 0, 0, tw, th);
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
 
-    const outBlob = await canvasToJpegBlob(canvas, 0.80);
+    const outBlob = await canvasToJpegBlob(canvas, 0.82);
+    canvas.width = 0;
+    canvas.height = 0;
     return { blob: outBlob, width: nw, height: nh };
   } finally {
     URL.revokeObjectURL(url);
+  }
+}
+
+// --------------------------------------------------------------------------
+// Videos: capture a real frame
+// --------------------------------------------------------------------------
+
+let offscreenHost = null;
+
+function getOffscreenHost() {
+  // iOS Safari only decodes frames reliably for <video> elements that are in the
+  // document and (technically) rendered, so keep a tiny, nearly invisible host.
+  if (offscreenHost && offscreenHost.isConnected) return offscreenHost;
+  offscreenHost = document.createElement('div');
+  offscreenHost.setAttribute('aria-hidden', 'true');
+  offscreenHost.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;overflow:hidden;opacity:0.01;pointer-events:none;z-index:-1;';
+  document.body.appendChild(offscreenHost);
+  return offscreenHost;
+}
+
+function waitForEvent(target, eventName, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      target.removeEventListener(eventName, onEvent);
+      target.removeEventListener('error', onError);
+      resolve(ok);
+    };
+    const onEvent = () => finish(true);
+    const onError = () => finish(false);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    target.addEventListener(eventName, onEvent);
+    target.addEventListener('error', onError);
+  });
+}
+
+function waitForPresentedFrame(video) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, 260);
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      video.requestVideoFrameCallback(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    }
+  });
+}
+
+async function seekToFrame(video, time) {
+  const target = Math.max(0, time);
+  let seeked = false;
+  try {
+    const pending = waitForEvent(video, 'seeked', 4000);
+    video.currentTime = target;
+    seeked = await pending;
+  } catch {
+    seeked = false;
+  }
+
+  if (!seeked || video.readyState < 2) {
+    // Some iOS codecs refuse to decode until playback has started once
+    try {
+      const playing = waitForEvent(video, 'timeupdate', 3000);
+      await video.play();
+      await playing;
+    } catch {}
+    try { video.pause(); } catch {}
+  }
+  await waitForPresentedFrame(video);
+}
+
+function isMostlyBlack(canvas) {
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 16;
+    probe.height = 9;
+    const pctx = probe.getContext('2d', { willReadFrequently: true });
+    pctx.drawImage(canvas, 0, 0, 16, 9);
+    const { data } = pctx.getImageData(0, 0, 16, 9);
+    let sum = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    }
+    return sum / (data.length / 4) < 10;
+  } catch {
+    return false;
   }
 }
 
@@ -140,73 +253,52 @@ async function generateVideoThumb(blob) {
   const url = URL.createObjectURL(blob);
   const video = document.createElement('video');
   video.muted = true;
+  video.defaultMuted = true;
   video.playsInline = true;
+  video.setAttribute('muted', '');
   video.setAttribute('playsinline', '');
   video.setAttribute('webkit-playsinline', '');
   video.preload = 'auto';
+  video.style.cssText = 'width:2px;height:2px;';
+  getOffscreenHost().appendChild(video);
 
   try {
-    await new Promise((resolve, reject) => {
-      let settled = false;
-      const done = (ok, err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        ok ? resolve() : reject(err);
-      };
+    const metaReady = waitForEvent(video, 'loadedmetadata', 9000);
+    video.src = url;
+    video.load();
+    if (!(await metaReady)) throw new Error('Video metadata unavailable');
 
-      const timer = setTimeout(() => {
-        if (video.readyState >= 2 && video.videoWidth > 0) done(true);
-        else done(false, new Error('Video thumbnail timeout'));
-      }, 6500);
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    const candidates = duration > 0
+      ? [Math.min(duration * 0.1, 2), Math.min(duration * 0.33, Math.max(0, duration - 0.2)), 0]
+      : [0];
 
-      video.onerror = () => done(false, new Error('Video decode failed'));
-
-      video.onloadedmetadata = () => {
-        const dur = Number.isFinite(video.duration) ? video.duration : 0;
-        const seekTarget = dur > 1.2 ? Math.min(1.0, dur * 0.12) : Math.min(0.1, dur / 2);
-        if (seekTarget > 0) {
-          try {
-            video.currentTime = seekTarget;
-          } catch {
-            if (video.readyState >= 2) done(true);
-          }
-        }
-      };
-
-      video.onseeked = () => {
-        if (video.videoWidth > 0) done(true);
-      };
-
-      video.onloadeddata = () => {
-        // Fallback if seek never fires on certain iOS codecs
-        setTimeout(() => {
-          if (!settled && video.videoWidth > 0) done(true);
-        }, 350);
-      };
-
-      video.src = url;
-      video.load();
-    });
-
-    const vw = video.videoWidth || 400;
-    const vh = video.videoHeight || 225;
-    const scale = Math.min(1, MAX_THUMB_EDGE / Math.max(vw, vh));
-    const tw = Math.max(1, Math.round(vw * scale));
-    const th = Math.max(1, Math.round(vh * scale));
-
+    const vw = video.videoWidth || 640;
+    const vh = video.videoHeight || 360;
+    const { w, h } = fitSize(vw, vh, MAX_EDGE.video);
     const canvas = document.createElement('canvas');
-    canvas.width = tw;
-    canvas.height = th;
+    canvas.width = w;
+    canvas.height = h;
     const ctx = canvas.getContext('2d');
-    ctx.drawImage(video, 0, 0, tw, th);
 
-    const outBlob = await canvasToJpegBlob(canvas, 0.78);
+    let drawn = false;
+    for (const time of candidates) {
+      await seekToFrame(video, time);
+      if (video.readyState < 2) continue;
+      ctx.drawImage(video, 0, 0, w, h);
+      drawn = true;
+      if (!isMostlyBlack(canvas)) break; // skip black intro frames when possible
+    }
+    if (!drawn) throw new Error('No decodable video frame');
+
+    const outBlob = await canvasToJpegBlob(canvas, 0.8);
+    canvas.width = 0;
+    canvas.height = 0;
     return {
       blob: outBlob,
-      width: vw,
-      height: vh,
-      duration: Number.isFinite(video.duration) ? video.duration : 0,
+      width: video.videoWidth || vw,
+      height: video.videoHeight || vh,
+      duration,
     };
   } finally {
     try {
@@ -214,20 +306,24 @@ async function generateVideoThumb(blob) {
       video.removeAttribute('src');
       video.load();
     } catch {}
+    video.remove();
     URL.revokeObjectURL(url);
   }
 }
 
+// --------------------------------------------------------------------------
+// PDF first page
+// --------------------------------------------------------------------------
+
 async function generatePdfThumb(blob) {
   const pdfjs = await loadPdfJs();
   const data = new Uint8Array(await blob.arrayBuffer());
-  const loadingTask = pdfjs.getDocument({ data, useSystemFonts: true, disableFontFace: false });
-  const pdf = await loadingTask.promise;
+  const pdf = await pdfjs.getDocument({ data, useSystemFonts: true }).promise;
 
   try {
     const page = await pdf.getPage(1);
     const baseVp = page.getViewport({ scale: 1 });
-    const scale = Math.min(2.0, MAX_THUMB_EDGE / Math.max(baseVp.width, baseVp.height));
+    const scale = Math.min(2.0, MAX_EDGE.pdf / Math.max(baseVp.width, baseVp.height));
     const viewport = page.getViewport({ scale });
 
     const canvas = document.createElement('canvas');
@@ -239,18 +335,45 @@ async function generatePdfThumb(blob) {
 
     await page.render({ canvasContext: ctx, viewport }).promise;
     const outBlob = await canvasToJpegBlob(canvas, 0.84);
-    const pageCount = pdf.numPages || 1;
     page.cleanup?.();
+    canvas.width = 0;
+    canvas.height = 0;
 
     return {
       blob: outBlob,
       width: Math.round(baseVp.width),
       height: Math.round(baseVp.height),
-      pageCount,
+      pageCount: pdf.numPages || 1,
     };
   } finally {
-    await pdf.destroy?.().catch?.(() => {});
+    try { await pdf.destroy?.(); } catch {}
   }
+}
+
+// --------------------------------------------------------------------------
+// Cache plumbing
+// --------------------------------------------------------------------------
+
+function blobFromRecord(rec) {
+  if (!rec) return null;
+  if (rec.data) return new Blob([rec.data], { type: rec.mime || 'image/jpeg' });
+  if (rec.blob instanceof Blob) return rec.blob;
+  return null;
+}
+
+function rememberEntry(item, meta, blob) {
+  const prev = memoryCache.get(item.id);
+  if (prev?.url) URL.revokeObjectURL(prev.url);
+  const entry = {
+    updatedAt: item.updatedAt,
+    url: URL.createObjectURL(blob),
+    width: meta.width || 0,
+    height: meta.height || 0,
+    duration: meta.duration || 0,
+    pageCount: meta.pageCount || 0,
+  };
+  memoryCache.set(item.id, entry);
+  return entry;
 }
 
 /**
@@ -261,73 +384,55 @@ export function ensureThumbnail(item) {
 
   const mem = getCachedThumbSync(item);
   if (mem) return Promise.resolve(mem);
-
-  if (inflight.has(item.id)) {
-    return inflight.get(item.id);
-  }
+  if (failed.get(item.id) === item.updatedAt) return Promise.resolve(null);
+  if (inflight.has(item.id)) return inflight.get(item.id);
 
   const job = (async () => {
-    // 1. Check persistent IndexedDB cache first
+    // 1. Persistent cache (ArrayBuffer records avoid iOS IndexedDB Blob-file bugs)
     try {
       const saved = await Storage.getThumbnailCache(item.id);
-      if (saved && saved.blob && saved.updatedAt === item.updatedAt) {
-        const entry = {
-          updatedAt: saved.updatedAt,
-          url: URL.createObjectURL(saved.blob),
-          width: saved.width || 0,
-          height: saved.height || 0,
-          duration: saved.duration || 0,
-          pageCount: saved.pageCount || 0,
-        };
-        memoryCache.set(item.id, entry);
-        return entry;
+      if (saved && saved.v === THUMB_VERSION && saved.updatedAt === item.updatedAt) {
+        const blob = blobFromRecord(saved);
+        if (blob) return rememberEntry(item, saved, blob);
       }
     } catch {}
 
-    // 2. Generate inside concurrency-limited worker queue
-    return enqueue(async () => {
+    // 2. Generate inside the right concurrency-limited queue
+    const cat = getFileCategory(item);
+    const run = cat === 'video' ? runVideoJob : runStillJob;
+    return run(async () => {
       const blob = await Storage.getBlob(item);
       if (!blob) return null;
 
-      const cat = getFileCategory(item);
       let result = null;
-      if (cat === 'image') {
-        result = await generateImageThumb(blob, item.mimeType);
-      } else if (cat === 'video') {
-        result = await generateVideoThumb(blob);
-      } else if (cat === 'pdf') {
-        result = await generatePdfThumb(blob);
-      }
-
+      if (cat === 'image') result = await generateImageThumb(blob, item.mimeType);
+      else if (cat === 'video') result = await generateVideoThumb(blob);
+      else if (cat === 'pdf') result = await generatePdfThumb(blob);
       if (!result || !result.blob) return null;
 
       const record = {
         id: item.id,
+        v: THUMB_VERSION,
         updatedAt: item.updatedAt,
-        blob: result.blob,
+        mime: result.blob.type || 'image/jpeg',
+        data: await result.blob.arrayBuffer(),
         width: result.width || 0,
         height: result.height || 0,
         duration: result.duration || 0,
         pageCount: result.pageCount || 0,
       };
       await Storage.putThumbnailCache(record).catch(() => {});
-
-      const prev = memoryCache.get(item.id);
-      if (prev?.url) URL.revokeObjectURL(prev.url);
-
-      const entry = {
-        updatedAt: record.updatedAt,
-        url: URL.createObjectURL(record.blob),
-        width: record.width,
-        height: record.height,
-        duration: record.duration,
-        pageCount: record.pageCount,
-      };
-      memoryCache.set(item.id, entry);
-      return entry;
+      return rememberEntry(item, record, result.blob);
     });
   })()
-    .catch(() => null)
+    .then((entry) => {
+      if (!entry) failed.set(item.id, item.updatedAt);
+      return entry;
+    })
+    .catch(() => {
+      failed.set(item.id, item.updatedAt);
+      return null;
+    })
     .finally(() => {
       inflight.delete(item.id);
     });
@@ -336,57 +441,103 @@ export function ensureThumbnail(item) {
   return job;
 }
 
-/**
- * Multi-page smooth Canvas PDF viewer for iOS Quick Look modal
- * (Replaces broken iOS Safari <iframe src="blob:..."> rendering)
- */
-export async function renderPdfViewer(blob, containerEl, statusEl = null) {
+// --------------------------------------------------------------------------
+// Full-page PDF viewer with lazy page rendering (keeps iOS canvas memory low)
+// --------------------------------------------------------------------------
+
+export async function mountPdfViewer(blob, containerEl, { scrollRoot = null, onPageCount = null } = {}) {
   const pdfjs = await loadPdfJs();
   const data = new Uint8Array(await blob.arrayBuffer());
   const pdf = await pdfjs.getDocument({ data, useSystemFonts: true }).promise;
-  const totalPages = pdf.numPages;
+  const total = pdf.numPages;
+  if (typeof onPageCount === 'function') onPageCount(total);
 
-  if (statusEl) {
-    statusEl.textContent = `${totalPages} ${totalPages === 1 ? 'page' : 'pages'}`;
-  }
+  const first = await pdf.getPage(1);
+  const firstVp = first.getViewport({ scale: 1 });
   containerEl.innerHTML = '';
 
-  const maxRender = Math.min(totalPages, 15);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const targetCssWidth = Math.max(280, Math.min(containerEl.clientWidth - 16, 680));
-
-  for (let p = 1; p <= maxRender; p++) {
-    const page = await pdf.getPage(p);
-    const vp1 = page.getViewport({ scale: 1 });
-    const cssScale = targetCssWidth / vp1.width;
-    const renderVp = page.getViewport({ scale: cssScale * dpr });
-
+  const pages = [];
+  for (let p = 1; p <= total; p++) {
     const wrap = document.createElement('div');
-    wrap.className = 'pdf-page-wrap';
-
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(renderVp.width);
-    canvas.height = Math.round(renderVp.height);
-    canvas.style.width = `${Math.round(vp1.width * cssScale)}px`;
-    canvas.style.height = `${Math.round(vp1.height * cssScale)}px`;
-
-    const ctx = canvas.getContext('2d', { alpha: false });
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    await page.render({ canvasContext: ctx, viewport: renderVp }).promise;
-    page.cleanup?.();
-
-    const pageTag = document.createElement('div');
-    pageTag.className = 'pdf-page-num';
-    pageTag.textContent = `${p} / ${totalPages}`;
-
-    wrap.appendChild(canvas);
-    wrap.appendChild(pageTag);
+    wrap.className = 'pdf-page';
+    wrap.dataset.page = String(p);
+    wrap.style.aspectRatio = `${firstVp.width} / ${firstVp.height}`;
+    const tag = document.createElement('div');
+    tag.className = 'pdf-page-num';
+    tag.textContent = `${p} / ${total}`;
+    wrap.appendChild(tag);
     containerEl.appendChild(wrap);
+    pages.push({ wrap, canvas: null, rendering: false, visible: false });
+  }
+
+  let destroyed = false;
+
+  const release = (st) => {
+    if (st.canvas) {
+      st.canvas.width = 0;
+      st.canvas.height = 0;
+      st.canvas.remove();
+      st.canvas = null;
+    }
+  };
+
+  const renderPage = async (idx) => {
+    const st = pages[idx];
+    if (destroyed || st.canvas || st.rendering) return;
+    st.rendering = true;
+    try {
+      const page = await pdf.getPage(idx + 1);
+      const base = page.getViewport({ scale: 1 });
+      st.wrap.style.aspectRatio = `${base.width} / ${base.height}`;
+      const cssWidth = st.wrap.clientWidth || containerEl.clientWidth || 360;
+      const vp = page.getViewport({ scale: (cssWidth / base.width) * dpr });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(vp.width));
+      canvas.height = Math.max(1, Math.round(vp.height));
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      page.cleanup?.();
+      if (destroyed || !st.visible) {
+        canvas.width = 0;
+        canvas.height = 0;
+        return;
+      }
+      st.canvas = canvas;
+      st.wrap.insertBefore(canvas, st.wrap.firstChild);
+    } catch {
+      // leave the white placeholder in place
+    } finally {
+      st.rendering = false;
+    }
+  };
+
+  let io = null;
+  if (typeof IntersectionObserver !== 'undefined') {
+    io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const idx = Number(entry.target.dataset.page) - 1;
+        const st = pages[idx];
+        if (!st) continue;
+        st.visible = entry.isIntersecting;
+        if (entry.isIntersecting) renderPage(idx);
+        else release(st);
+      }
+    }, { root: scrollRoot, rootMargin: '1200px 0px' });
+    pages.forEach((st) => io.observe(st.wrap));
+  } else {
+    for (let i = 0; i < Math.min(total, 15); i++) {
+      pages[i].visible = true;
+      await renderPage(i);
+    }
   }
 
   return () => {
+    destroyed = true;
+    io?.disconnect();
+    pages.forEach(release);
     pdf.destroy?.().catch?.(() => {});
   };
 }

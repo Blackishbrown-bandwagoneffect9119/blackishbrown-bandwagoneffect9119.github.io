@@ -15,6 +15,8 @@ Website: **`https://fileshelper.github.io`**
 - **Nén & chuyển đổi định dạng ảnh**: Chuyển sang JPEG / WebP / PNG, thu gọn độ phân giải và tự động xóa siêu dữ liệu EXIF.
 - **Tổ chức thông minh**: Thư mục lồng nhau, 6 thẻ màu (Color Tags), gắn sao (Starred), tìm kiếm tức thì, chế độ Danh sách / Lưới, Thùng rác khôi phục, xuất trực tiếp qua **iOS Share Sheet** (Lưu vào Tệp, AirDrop, Ảnh, Zalo...).
 - **Song ngữ Việt / Anh**: Chuyển đổi tức thì trong ứng dụng.
+- **Giao diện Media tự động (v1.2)**: Thư mục có ảnh + video chiếm hơn 50% tự chuyển sang bố cục kiểu YouTube (video thẻ 16:9 có thời lượng, ảnh dạng lưới kiểu Ảnh iOS). Có thể đổi bố cục riêng cho từng thư mục trong menu •••.
+- **Mở tệp thành trang riêng (v1.2)**: Ảnh toàn màn hình (chụm/chạm đúp để phóng to, vuốt ngang để chuyển ảnh, vuốt xuống để đóng), trang video kiểu YouTube có danh sách "Tiếp theo", PDF cuộn nhiều trang, văn bản xem/sửa tại chỗ. Nút Back của hệ thống hoạt động bình thường.
 
 ## Triển khai lên GitHub Pages (`fileshelper.github.io`)
 

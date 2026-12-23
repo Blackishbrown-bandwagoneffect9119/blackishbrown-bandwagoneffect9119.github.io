@@ -1,0 +1,1072 @@
+// ==========================================================================
+// FilesHelper — Full-Page File Viewer
+// Every file opens as its own page (history entry "#view=<id>") instead of a
+// popup sheet: images (zoom / swipe), video & audio (YouTube-style page with
+// "Up next"), PDF (lazy pages), text/code (view + edit), ZIP and other files.
+// ==========================================================================
+
+import {
+  t, getLang, formatBytes, formatDate, getFileCategory, isEditableText,
+  escapeHtml, getExtension, splitFilename
+} from './i18n.js';
+import { Icons, categoryIcon } from './icons.js';
+import * as Storage from './storage.js';
+import * as Thumbnails from './thumbnails.js';
+import { parseZip, extractZipEntry } from './zip.js';
+import { renderMarkdownSafe } from './tools.js';
+import { showToast, openConfirmSheet } from './ui.js';
+
+const L = (vi, en) => (getLang() === 'vi' ? vi : en);
+const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
+
+let ctx = null;        // callbacks provided by app.js
+let root = null;       // #viewer-root element
+let current = null;    // { item, siblings, kind, cleanups, dirty, extraSub, keyNav }
+let pushed = false;    // true when we pushed the history entry ourselves
+let session = 0;       // bumps on every mount/teardown to drop stale async work
+let savedThemeColor = null;
+
+// ==========================================================================
+// Public API
+// ==========================================================================
+
+export function initViewer(context) {
+  ctx = context;
+  window.addEventListener('popstate', handlePopState);
+}
+
+export function isViewerOpen() {
+  return current !== null;
+}
+
+export function openViewer(item, { siblings = null, edit = false } = {}) {
+  if (!ctx || !item || item.type !== 'file') return;
+  const list = siblings && siblings.length ? siblings : (current?.siblings || ctx.getSiblingIds(item));
+  if (current) {
+    history.replaceState({ fhViewer: true }, '', viewHash(item.id));
+  } else {
+    history.pushState({ fhViewer: true }, '', viewHash(item.id));
+    pushed = true;
+  }
+  mount(item, { siblings: list, edit });
+}
+
+/** Re-open the viewer after a reload when the URL still has #view=<id>. */
+export function restoreFromLocation() {
+  const id = parseHash();
+  if (!id) return false;
+  const item = ctx.getItem(id);
+  if (!item || item.trashed || item.type !== 'file') {
+    history.replaceState(null, '', baseUrl());
+    return false;
+  }
+  history.replaceState({ fhViewer: true }, '', viewHash(id));
+  pushed = false;
+  mount(item, { siblings: ctx.getSiblingIds(item), edit: false });
+  return true;
+}
+
+export function closeViewer() {
+  if (!current) return;
+  if (current.dirty) {
+    confirmDiscard().then((ok) => {
+      if (ok && current) {
+        current.dirty = false;
+        closeViewer();
+      }
+    });
+    return;
+  }
+  if (pushed && history.state && history.state.fhViewer) {
+    pushed = false;
+    const s = session;
+    history.back(); // popstate tears the page down
+    setTimeout(() => {
+      if (current && session === s && !parseHash()) teardown();
+    }, 450);
+  } else {
+    history.replaceState(null, '', baseUrl());
+    teardown();
+  }
+}
+
+/** Called after every data refresh so renames / trash / stars show up live. */
+export function syncViewer() {
+  if (!current) return;
+  const fresh = ctx.getItem(current.item.id);
+  if (!fresh || fresh.trashed) {
+    current.dirty = false;
+    closeViewer();
+    return;
+  }
+  if (fresh !== current.item) {
+    current.item = fresh;
+    updateChrome();
+  }
+}
+
+// ==========================================================================
+// Routing helpers
+// ==========================================================================
+
+function viewHash(id) {
+  return `#view=${encodeURIComponent(id)}`;
+}
+
+function parseHash() {
+  const m = /^#view=([^&]+)/.exec(window.location.hash || '');
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return null;
+  }
+}
+
+function baseUrl() {
+  return window.location.pathname + window.location.search;
+}
+
+function handlePopState(event) {
+  const id = parseHash();
+  if (!id) {
+    if (!current) return;
+    if (current.dirty) {
+      // Back gesture with unsaved edits: stay on the page and ask first
+      history.pushState({ fhViewer: true }, '', viewHash(current.item.id));
+      pushed = true;
+      confirmDiscard().then((ok) => {
+        if (ok && current) {
+          current.dirty = false;
+          closeViewer();
+        }
+      });
+      return;
+    }
+    teardown();
+    return;
+  }
+  const item = ctx.getItem(id);
+  if (!item || item.trashed || item.type !== 'file') {
+    history.replaceState(null, '', baseUrl());
+    teardown();
+    return;
+  }
+  if (event.state && event.state.fhViewer) pushed = true;
+  if (!current || current.item.id !== id) {
+    mount(item, { siblings: current?.siblings || ctx.getSiblingIds(item), edit: false });
+  }
+}
+
+function confirmDiscard() {
+  return openConfirmSheet({
+    title: L('Bỏ thay đổi?', 'Discard changes?'),
+    message: L('Nội dung bạn vừa sửa chưa được lưu.', 'Your edits have not been saved.'),
+    confirmText: L('Bỏ thay đổi', 'Discard'),
+    danger: true,
+  });
+}
+
+// ==========================================================================
+// Page lifecycle
+// ==========================================================================
+
+function ensureRoot() {
+  if (root) return root;
+  root = document.createElement('div');
+  root.id = 'viewer-root';
+  root.setAttribute('role', 'dialog');
+  root.setAttribute('aria-modal', 'true');
+  document.body.appendChild(root);
+  document.documentElement.classList.add('viewer-open');
+  const shell = document.querySelector('.app-shell');
+  if (shell) shell.inert = true;
+  document.addEventListener('keydown', onKeyDown);
+  return root;
+}
+
+function runCleanups() {
+  if (!current) return;
+  const fns = current.cleanups.splice(0);
+  for (const fn of fns) {
+    try { fn(); } catch {}
+  }
+}
+
+function teardown() {
+  session++;
+  runCleanups();
+  current = null;
+  if (root) {
+    root.remove();
+    root = null;
+  }
+  document.documentElement.classList.remove('viewer-open');
+  const shell = document.querySelector('.app-shell');
+  if (shell) shell.inert = false;
+  document.removeEventListener('keydown', onKeyDown);
+  setThemeColor(null);
+}
+
+function trackUrl(url) {
+  current?.cleanups.push(() => URL.revokeObjectURL(url));
+  return url;
+}
+
+function setThemeColor(color) {
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (!meta) return;
+  if (savedThemeColor === null) savedThemeColor = meta.getAttribute('content') || '#F3F5F9';
+  meta.setAttribute('content', color || savedThemeColor);
+}
+
+function resolveKind(item) {
+  const cat = getFileCategory(item);
+  if (getExtension(item.name) === 'zip') return 'zip';
+  if (cat === 'image' || cat === 'video' || cat === 'audio' || cat === 'pdf') return cat;
+  if (isEditableText(item)) return 'text';
+  return 'other';
+}
+
+function subtitle(item) {
+  const base = `${formatBytes(item.size)} • ${formatDate(item.updatedAt)}`;
+  return current?.extraSub ? `${base} • ${current.extraSub}` : base;
+}
+
+function updateChrome() {
+  if (!root || !current) return;
+  const nameEl = root.querySelector('#vw-name');
+  const subEl = root.querySelector('#vw-sub');
+  if (nameEl) nameEl.textContent = current.item.name;
+  if (subEl) subEl.textContent = subtitle(current.item);
+  root.querySelectorAll('[data-live-name]').forEach((el) => {
+    el.textContent = current.item.name;
+  });
+  const starBtn = root.querySelector('[data-act="star"]');
+  if (starBtn) {
+    starBtn.classList.toggle('on', Boolean(current.item.starred));
+    starBtn.innerHTML = starChipInner(current.item);
+  }
+}
+
+function loadingHtml(label = '') {
+  return `
+    <div class="viewer-loading">
+      <span class="spinner"></span>
+      <span>${escapeHtml(label || L('Đang mở tệp…', 'Opening file…'))}</span>
+    </div>
+  `;
+}
+
+async function mount(item, { siblings, edit }) {
+  runCleanups();
+  ensureRoot();
+  const my = ++session;
+  const kind = resolveKind(item);
+  current = { item, siblings: siblings || [], kind, cleanups: [], dirty: false, extraSub: '', keyNav: null };
+
+  root.className = `viewer-page kind-${kind}`;
+  root.scrollTop = 0;
+  setThemeColor(kind === 'image' ? '#000000' : null);
+  root.innerHTML = `
+    ${renderBar(item, kind)}
+    <div class="viewer-body" id="vw-body">${loadingHtml()}</div>
+  `;
+  bindBar();
+
+  let blob = null;
+  let readErr = null;
+  try {
+    blob = await Storage.getBlob(item);
+  } catch (err) {
+    readErr = err;
+  }
+  if (my !== session) return;
+  if (!blob) {
+    renderReadError(readErr);
+    return;
+  }
+
+  const body = root.querySelector('#vw-body');
+  try {
+    if (kind === 'image') renderImage(body, blob, my);
+    else if (kind === 'video' || kind === 'audio') renderTimeMedia(body, blob, kind, my);
+    else if (kind === 'pdf') renderPdf(body, blob, my);
+    else if (kind === 'text') await renderText(body, blob, my, edit);
+    else if (kind === 'zip') await renderZip(body, blob, my);
+    else renderOther(body);
+  } catch (err) {
+    if (my === session) renderReadError(err);
+  }
+}
+
+function onKeyDown(e) {
+  if (!current) return;
+  if (document.querySelector('.sheet-backdrop.open')) return;
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    closeViewer();
+  } else if (current.keyNav && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    e.preventDefault();
+    current.keyNav(e.key === 'ArrowRight' ? 1 : -1);
+  }
+}
+
+// ==========================================================================
+// Top bar
+// ==========================================================================
+
+function renderBar(item, kind) {
+  return `
+    <header class="viewer-bar">
+      <button type="button" class="vbar-btn" id="vw-back" aria-label="${escapeHtml(t('back'))}">${Icons.chevronLeft(24)}</button>
+      <div class="vbar-title">
+        <div class="vbar-name" id="vw-name">${escapeHtml(item.name)}</div>
+        <div class="vbar-sub" id="vw-sub">${escapeHtml(subtitle(item))}</div>
+      </div>
+      <div class="vbar-actions">
+        ${kind === 'text' ? `<button type="button" class="vbar-pill" id="vw-save" hidden>${escapeHtml(t('save'))}</button>` : ''}
+        ${kind === 'zip' ? `<button type="button" class="vbar-pill" id="vw-extract-all" hidden>${escapeHtml(L('Giải nén hết', 'Extract all'))}</button>` : ''}
+        <button type="button" class="vbar-btn" id="vw-share" aria-label="${escapeHtml(t('actShare'))}">${Icons.share(20)}</button>
+        <button type="button" class="vbar-btn" id="vw-more" aria-label="${escapeHtml(L('Thêm thao tác', 'More actions'))}">${Icons.more(20)}</button>
+      </div>
+    </header>
+  `;
+}
+
+function bindBar() {
+  root.querySelector('#vw-back').addEventListener('click', closeViewer);
+  root.querySelector('#vw-share').addEventListener('click', () => current && ctx.share([current.item]));
+  root.querySelector('#vw-more').addEventListener('click', () => current && ctx.openActions(current.item));
+}
+
+function starChipInner(item) {
+  return `${Icons.star(16, Boolean(item.starred))}<span>${escapeHtml(item.starred ? L('Đã gắn sao', 'Starred') : L('Gắn sao', 'Star'))}</span>`;
+}
+
+// ==========================================================================
+// Error states
+// ==========================================================================
+
+function renderReadError(err) {
+  const body = root?.querySelector('#vw-body');
+  if (!body || !current) return;
+  const detail = err ? `${err.name || 'Error'}: ${err.message || err}` : '';
+  body.innerHTML = `
+    <div class="viewer-state">
+      <div class="viewer-state-icon warn">${Icons.info(30)}</div>
+      <h2>${escapeHtml(L('Không đọc được dữ liệu tệp', 'Could not read file data'))}</h2>
+      <p>${escapeHtml(L(
+        'Thông tin tệp vẫn còn nhưng nội dung không đọc được từ bộ nhớ của trình duyệt. Hãy thử lại. Nếu vẫn lỗi, có thể iOS đã dọn dữ liệu khi máy thiếu dung lượng hoặc lần nhập trước bị gián đoạn. Khi đó hãy xóa mục này và nhập lại tệp gốc.',
+        'The file entry exists but its content could not be read from browser storage. Try again. If it still fails, iOS may have purged the data under storage pressure or the earlier import was interrupted. In that case move this item to Trash and import the original again.'
+      ))}</p>
+      ${detail ? `<code>${escapeHtml(detail)}</code>` : ''}
+      <div class="viewer-state-actions">
+        <button type="button" class="pill-btn solid" id="vw-retry">${Icons.restore(15)} ${escapeHtml(L('Thử lại', 'Retry'))}</button>
+        <button type="button" class="pill-btn danger" id="vw-trash">${Icons.trash(15)} ${escapeHtml(t('actTrash'))}</button>
+      </div>
+    </div>
+  `;
+  body.querySelector('#vw-retry').addEventListener('click', () => {
+    if (current) mount(current.item, { siblings: current.siblings, edit: false });
+  });
+  body.querySelector('#vw-trash').addEventListener('click', () => current && ctx.trash(current.item));
+}
+
+function renderPlaybackError(host, kind) {
+  if (!host || host.querySelector('.player-error')) return;
+  const box = document.createElement('div');
+  box.className = 'player-error';
+  box.innerHTML = `
+    <div>${escapeHtml(kind === 'image'
+      ? L('Không hiển thị được ảnh này (định dạng chưa hỗ trợ hoặc dữ liệu hỏng).', 'This image cannot be displayed (unsupported format or damaged data).')
+      : L('Không phát được tệp này trên thiết bị (định dạng, codec chưa hỗ trợ hoặc dữ liệu hỏng).', 'This file cannot be played here (unsupported format/codec or damaged data).'))}</div>
+    <div class="viewer-state-actions">
+      <button type="button" class="pill-btn" data-err="retry">${escapeHtml(L('Thử lại', 'Retry'))}</button>
+      <button type="button" class="pill-btn solid" data-err="share">${escapeHtml(L('Mở bằng ứng dụng khác', 'Open in another app'))}</button>
+    </div>
+  `;
+  host.appendChild(box);
+  box.querySelector('[data-err="retry"]').addEventListener('click', () => {
+    if (current) mount(current.item, { siblings: current.siblings, edit: false });
+  });
+  box.querySelector('[data-err="share"]').addEventListener('click', () => current && ctx.share([current.item]));
+}
+
+// ==========================================================================
+// Image page: full-screen, pinch / double-tap zoom, swipe prev/next, swipe down to close
+// ==========================================================================
+
+function renderImage(body, blob, my) {
+  const item = current.item;
+  const imageIds = current.siblings.filter((id) => {
+    const it = ctx.getItem(id);
+    return it && !it.trashed && it.type === 'file' && getFileCategory(it) === 'image';
+  });
+  if (!imageIds.includes(item.id)) imageIds.unshift(item.id);
+  const idx = imageIds.indexOf(item.id);
+  const thumb = Thumbnails.getCachedThumbSync(item);
+
+  body.innerHTML = `
+    <div class="img-stage" id="vw-stage">
+      ${thumb?.url ? `<img class="img-placeholder" src="${thumb.url}" alt="" draggable="false" />` : `<div class="viewer-loading"><span class="spinner"></span></div>`}
+      <img class="img-full" id="vw-img" alt="${escapeHtml(item.name)}" draggable="false" />
+      ${imageIds.length > 1 ? `
+        <button type="button" class="img-nav prev" data-nav="-1" aria-label="Previous" ${idx <= 0 ? 'disabled' : ''}>${Icons.chevronLeft(22)}</button>
+        <button type="button" class="img-nav next" data-nav="1" aria-label="Next" ${idx >= imageIds.length - 1 ? 'disabled' : ''}>${Icons.chevronRight(22)}</button>
+        <div class="img-counter">${idx + 1} / ${imageIds.length}</div>
+      ` : ''}
+    </div>
+  `;
+
+  const stage = body.querySelector('#vw-stage');
+  const img = body.querySelector('#vw-img');
+
+  const go = (step) => {
+    const targetId = imageIds[idx + step];
+    const next = targetId ? ctx.getItem(targetId) : null;
+    if (!next) return false;
+    openViewer(next, { siblings: current.siblings });
+    return true;
+  };
+
+  img.addEventListener('load', () => {
+    if (my !== session) return;
+    img.classList.add('loaded');
+    stage.querySelectorAll('.img-placeholder, .viewer-loading').forEach((el) => el.remove());
+  });
+  img.addEventListener('error', () => {
+    if (my === session) renderPlaybackError(stage, 'image');
+  });
+  img.src = trackUrl(URL.createObjectURL(blob));
+
+  stage.querySelectorAll('[data-nav]').forEach((b) => {
+    b.addEventListener('click', () => go(Number(b.dataset.nav)));
+  });
+
+  current.cleanups.push(attachZoomPan(stage, img, {
+    onSwipe: (step) => go(step),
+    onTap: () => root?.classList.toggle('chrome-hidden'),
+    onDismiss: () => closeViewer(),
+  }));
+  current.keyNav = go;
+}
+
+function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
+  const pts = new Map();
+  let s = 1;
+  let tx = 0;
+  let ty = 0;
+  let start = null;
+  let mode = null; // 'pinch' | 'pan' | 'swipe' | 'dismiss'
+  let moved = false;
+  let dragX = 0;
+  let dragY = 0;
+  let lastTap = 0;
+  let lastTapPos = { x: 0, y: 0 };
+  let tapTimer = null;
+
+  const rel = (x, y) => {
+    const r = stage.getBoundingClientRect();
+    return { x: x - r.left - r.width / 2, y: y - r.top - r.height / 2 };
+  };
+
+  const clamp = () => {
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    const ratio = (img.naturalWidth || sw) / (img.naturalHeight || sh);
+    let dw = sw;
+    let dh = sw / ratio;
+    if (dh > sh) {
+      dh = sh;
+      dw = sh * ratio;
+    }
+    const mx = Math.max(0, (dw * s - sw) / 2);
+    const my = Math.max(0, (dh * s - sh) / 2);
+    tx = Math.min(mx, Math.max(-mx, tx));
+    ty = Math.min(my, Math.max(-my, ty));
+  };
+
+  const apply = (animate) => {
+    img.style.transition = animate ? 'transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1)' : 'none';
+    img.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
+  };
+
+  const reset = (animate = true) => {
+    s = 1;
+    tx = 0;
+    ty = 0;
+    stage.style.removeProperty('--dim');
+    apply(animate);
+  };
+
+  const zoomAt = (target, cx, cy) => {
+    const ns = Math.min(5, Math.max(1, target));
+    const px = (cx - tx) / s;
+    const py = (cy - ty) / s;
+    tx = cx - px * ns;
+    ty = cy - py * ns;
+    s = ns;
+    if (s <= 1.001) {
+      s = 1;
+      tx = 0;
+      ty = 0;
+    }
+    clamp();
+  };
+
+  const handleTap = (e) => {
+    const now = Date.now();
+    const p = rel(e.clientX, e.clientY);
+    if (now - lastTap < 280 && Math.hypot(p.x - lastTapPos.x, p.y - lastTapPos.y) < 30) {
+      clearTimeout(tapTimer);
+      lastTap = 0;
+      if (s > 1.01) reset(true);
+      else {
+        zoomAt(2.5, p.x, p.y);
+        apply(true);
+      }
+      return;
+    }
+    lastTap = now;
+    lastTapPos = p;
+    clearTimeout(tapTimer);
+    tapTimer = setTimeout(() => onTap(), 280);
+  };
+
+  const onDown = (e) => {
+    if (e.target.closest('button, .player-error')) return;
+    try { stage.setPointerCapture(e.pointerId); } catch {}
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 2) {
+      const [a, b] = [...pts.values()];
+      start = {
+        dist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+        s, tx, ty,
+        mid: rel((a.x + b.x) / 2, (a.y + b.y) / 2),
+      };
+      mode = 'pinch';
+      moved = true;
+    } else if (pts.size === 1) {
+      start = { x: e.clientX, y: e.clientY, tx, ty };
+      mode = null;
+      moved = false;
+    }
+  };
+
+  const onMove = (e) => {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (mode === 'pinch' && pts.size >= 2) {
+      const [a, b] = [...pts.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      const mid = rel((a.x + b.x) / 2, (a.y + b.y) / 2);
+      const ns = Math.min(5, Math.max(1, start.s * (d / start.dist)));
+      const px = (start.mid.x - start.tx) / start.s;
+      const py = (start.mid.y - start.ty) / start.s;
+      s = ns;
+      tx = mid.x - px * ns;
+      ty = mid.y - py * ns;
+      clamp();
+      apply(false);
+      return;
+    }
+
+    if (pts.size !== 1 || !start || start.x === undefined) return;
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    if (!moved && Math.hypot(dx, dy) > 8) {
+      moved = true;
+      if (s > 1.01) mode = 'pan';
+      else mode = Math.abs(dx) > Math.abs(dy) ? 'swipe' : (dy > 0 ? 'dismiss' : null);
+    }
+    if (mode === 'pan') {
+      tx = start.tx + dx;
+      ty = start.ty + dy;
+      clamp();
+      apply(false);
+    } else if (mode === 'swipe') {
+      dragX = dx;
+      img.style.transition = 'none';
+      img.style.transform = `translate3d(${dx}px, 0, 0)`;
+    } else if (mode === 'dismiss') {
+      dragY = Math.max(0, dy);
+      img.style.transition = 'none';
+      img.style.transform = `translate3d(0, ${dragY}px, 0) scale(${1 - Math.min(dragY / 1400, 0.2)})`;
+      stage.style.setProperty('--dim', String(Math.max(0.35, 1 - dragY / 500)));
+    }
+  };
+
+  const onUp = (e) => {
+    if (!pts.has(e.pointerId)) return;
+    pts.delete(e.pointerId);
+
+    if (mode === 'pinch') {
+      if (pts.size === 1) {
+        const [p] = [...pts.values()];
+        start = { x: p.x, y: p.y, tx, ty };
+        mode = s > 1.01 ? 'pan' : null;
+      } else if (pts.size === 0) {
+        if (s < 1.02) reset(true);
+        else {
+          clamp();
+          apply(true);
+        }
+        mode = null;
+        start = null;
+      }
+      return;
+    }
+    if (pts.size > 0) return;
+
+    if (e.type !== 'pointercancel') {
+      if (mode === 'swipe') {
+        const navigated = Math.abs(dragX) > 60 && onSwipe(dragX < 0 ? 1 : -1);
+        if (!navigated) reset(true);
+      } else if (mode === 'dismiss') {
+        if (dragY > 110) onDismiss();
+        else reset(true);
+      } else if (!moved) {
+        handleTap(e);
+      }
+    } else if (mode === 'swipe' || mode === 'dismiss') {
+      reset(true);
+    }
+    mode = null;
+    start = null;
+    dragX = 0;
+    dragY = 0;
+  };
+
+  const preventGesture = (e) => e.preventDefault();
+  const onResize = () => {
+    clamp();
+    apply(false);
+  };
+
+  stage.addEventListener('pointerdown', onDown);
+  stage.addEventListener('pointermove', onMove);
+  stage.addEventListener('pointerup', onUp);
+  stage.addEventListener('pointercancel', onUp);
+  stage.addEventListener('gesturestart', preventGesture);
+  window.addEventListener('resize', onResize);
+
+  return () => {
+    clearTimeout(tapTimer);
+    stage.removeEventListener('pointerdown', onDown);
+    stage.removeEventListener('pointermove', onMove);
+    stage.removeEventListener('pointerup', onUp);
+    stage.removeEventListener('pointercancel', onUp);
+    stage.removeEventListener('gesturestart', preventGesture);
+    window.removeEventListener('resize', onResize);
+  };
+}
+
+// ==========================================================================
+// Video / Audio page (YouTube-style: player, title, action chips, Up next)
+// ==========================================================================
+
+function renderUpNextItem(it, kind) {
+  const th = ctx.renderThumb(it, 'yt');
+  return `
+    <button type="button" class="upnext-item" data-open-id="${it.id}">
+      <span class="upnext-thumb ${kind}" data-thumb-id="${it.id}" data-thumb-kind="yt" ${th.ready ? 'data-thumb-ready="1"' : ''}>${th.html}</span>
+      <span class="upnext-body">
+        <span class="upnext-name">${escapeHtml(it.name)}</span>
+        <span class="upnext-meta">${escapeHtml(formatBytes(it.size))} • ${escapeHtml(formatDate(it.updatedAt))}</span>
+      </span>
+    </button>
+  `;
+}
+
+function renderTimeMedia(body, blob, kind, my) {
+  const item = current.item;
+  const isVideo = kind === 'video';
+  const sameKind = current.siblings
+    .map((id) => ctx.getItem(id))
+    .filter((it) => it && !it.trashed && it.type === 'file' && getFileCategory(it) === kind);
+  const pos = sameKind.findIndex((it) => it.id === item.id);
+  const upNext = pos >= 0
+    ? [...sameKind.slice(pos + 1), ...sameKind.slice(0, pos)]
+    : sameKind.filter((it) => it.id !== item.id);
+
+  const thumb = Thumbnails.getCachedThumbSync(item);
+  const ratio = thumb?.width > 0 && thumb?.height > 0 ? thumb.width / thumb.height : 16 / 9;
+
+  body.innerHTML = `
+    <div class="video-layout">
+      ${isVideo ? `
+        <div class="player-wrap ${ratio >= 1 ? 'sticky' : ''}" id="vw-player" style="--ratio:${ratio.toFixed(4)};">
+          <video id="vw-media" controls playsinline webkit-playsinline preload="metadata" ${thumb?.url ? `poster="${thumb.url}"` : ''}></video>
+        </div>
+      ` : `
+        <div class="player-wrap audio-cover" id="vw-player">${Icons.audio(56)}</div>
+      `}
+      <div class="video-info">
+        <h1 class="video-title" data-live-name>${escapeHtml(item.name)}</h1>
+        <div class="video-meta">
+          <span>${escapeHtml(formatBytes(item.size))}</span>
+          <span>•</span>
+          <span id="vw-duration">${thumb?.duration ? escapeHtml(Thumbnails.formatDuration(thumb.duration)) : '—'}</span>
+          <span>•</span>
+          <span>${escapeHtml(formatDate(item.updatedAt))}</span>
+        </div>
+        ${!isVideo ? `<audio id="vw-media" class="audio-el" controls preload="metadata"></audio>` : ''}
+        <div class="action-chips">
+          <button type="button" class="chip-btn" data-act="share">${Icons.share(16)}<span>${escapeHtml(t('selShare'))}</span></button>
+          <button type="button" class="chip-btn" data-act="download">${Icons.download(16)}<span>${escapeHtml(L('Tải xuống', 'Download'))}</span></button>
+          <button type="button" class="chip-btn" data-act="speed">${Icons.clock(16)}<span id="vw-speed">1x</span></button>
+          <button type="button" class="chip-btn ${item.starred ? 'on' : ''}" data-act="star">${starChipInner(item)}</button>
+          <button type="button" class="chip-btn" data-act="info">${Icons.info(16)}<span>${escapeHtml(L('Thông tin', 'Info'))}</span></button>
+          <button type="button" class="chip-btn danger" data-act="trash">${Icons.trash(16)}<span>${escapeHtml(t('selDelete'))}</span></button>
+        </div>
+      </div>
+      ${upNext.length ? `
+        <section class="upnext">
+          <h2 class="upnext-title">${escapeHtml(L('Tiếp theo trong thư mục', 'Up next in this folder'))} <span>${upNext.length}</span></h2>
+          ${upNext.map((it) => renderUpNextItem(it, kind)).join('')}
+        </section>
+      ` : ''}
+    </div>
+  `;
+
+  const media = body.querySelector('#vw-media');
+  const wrap = body.querySelector('#vw-player');
+
+  media.addEventListener('loadedmetadata', () => {
+    if (my !== session) return;
+    if (Number.isFinite(media.duration)) {
+      body.querySelector('#vw-duration').textContent = Thumbnails.formatDuration(media.duration);
+    }
+    if (isVideo && media.videoWidth && media.videoHeight) {
+      const r = media.videoWidth / media.videoHeight;
+      wrap.style.setProperty('--ratio', r.toFixed(4));
+      wrap.classList.toggle('sticky', r >= 1);
+    }
+  });
+  media.addEventListener('error', () => {
+    if (my === session) renderPlaybackError(wrap, kind);
+  });
+  media.src = trackUrl(URL.createObjectURL(blob));
+  const playing = media.play();
+  if (playing && typeof playing.catch === 'function') playing.catch(() => {});
+  current.cleanups.push(() => {
+    try {
+      media.pause();
+      media.removeAttribute('src');
+      media.load();
+    } catch {}
+  });
+
+  // Poster from the thumbnail cache when it was not in memory yet
+  if (isVideo && !thumb) {
+    Thumbnails.ensureThumbnail(item).then((th) => {
+      if (my !== session || !th?.url) return;
+      if (!media.getAttribute('poster')) media.setAttribute('poster', th.url);
+    });
+  }
+
+  let speedIdx = 0;
+  body.querySelectorAll('[data-act]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!current) return;
+      const act = btn.dataset.act;
+      if (act === 'share') ctx.share([current.item]);
+      else if (act === 'download') ctx.share([current.item], true);
+      else if (act === 'speed') {
+        speedIdx = (speedIdx + 1) % SPEEDS.length;
+        media.playbackRate = SPEEDS[speedIdx];
+        body.querySelector('#vw-speed').textContent = `${SPEEDS[speedIdx]}x`;
+        btn.classList.toggle('on', SPEEDS[speedIdx] !== 1);
+      } else if (act === 'star') ctx.toggleStar(current.item);
+      else if (act === 'info') ctx.openInfo(current.item);
+      else if (act === 'trash') ctx.trash(current.item);
+    });
+  });
+
+  body.querySelectorAll('[data-open-id]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const it = ctx.getItem(b.dataset.openId);
+      if (it) openViewer(it, { siblings: current.siblings });
+    });
+  });
+  ctx.hydrateThumbs(body);
+}
+
+// ==========================================================================
+// PDF page
+// ==========================================================================
+
+function renderPdf(body, blob, my) {
+  body.innerHTML = `<div class="pdf-pages" id="vw-pdf">${loadingHtml(L('Đang kết xuất trang PDF…', 'Rendering PDF pages…'))}</div>`;
+  const host = body.querySelector('#vw-pdf');
+  Thumbnails.mountPdfViewer(blob, host, {
+    scrollRoot: root,
+    onPageCount: (n) => {
+      if (my !== session) return;
+      current.extraSub = L(`${n} trang`, `${n} ${n === 1 ? 'page' : 'pages'}`);
+      updateChrome();
+    },
+  }).then((cleanup) => {
+    if (my !== session) {
+      cleanup();
+      return;
+    }
+    current.cleanups.push(cleanup);
+  }).catch(() => {
+    if (my !== session) return;
+    const url = trackUrl(URL.createObjectURL(blob));
+    host.innerHTML = `
+      <div class="viewer-state">
+        <div class="viewer-state-icon file-thumb pdf">${Icons.pdf(32)}</div>
+        <h2>${escapeHtml(L('Không kết xuất được PDF trong ứng dụng', 'Could not render this PDF in the app'))}</h2>
+        <p>${escapeHtml(L('Bạn vẫn có thể mở bằng trình xem PDF của iOS hoặc chia sẻ sang ứng dụng khác.', 'You can still open it in the system PDF viewer or share it to another app.'))}</p>
+        <div class="viewer-state-actions">
+          <button type="button" class="pill-btn solid" id="vw-pdf-native">${escapeHtml(L('Mở bằng trình xem hệ thống', 'Open in system viewer'))}</button>
+          <button type="button" class="pill-btn" id="vw-pdf-share">${escapeHtml(t('selShare'))}</button>
+        </div>
+      </div>
+    `;
+    host.querySelector('#vw-pdf-native').addEventListener('click', () => window.open(url, '_blank'));
+    host.querySelector('#vw-pdf-share').addEventListener('click', () => current && ctx.share([current.item]));
+  });
+}
+
+// ==========================================================================
+// Text / Markdown / JSON / code page (view + edit in place)
+// ==========================================================================
+
+async function renderText(body, blob, my, startInEdit) {
+  const text = await blob.text();
+  if (my !== session) return;
+
+  const ext = getExtension(current.item.name);
+  const isMd = ext === 'md' || ext === 'markdown';
+  const isJson = ext === 'json';
+  let mode = startInEdit ? 'edit' : 'view';
+  let saved = text;
+
+  body.innerHTML = `
+    <div class="text-toolbar">
+      <div class="seg-compact" role="tablist">
+        <button type="button" data-mode="view">${escapeHtml(L('Xem', 'View'))}</button>
+        <button type="button" data-mode="edit">${escapeHtml(L('Sửa', 'Edit'))}</button>
+      </div>
+      ${isJson ? `<button type="button" class="mini-btn" id="vw-json">{ } ${escapeHtml(L('Định dạng', 'Format'))}</button>` : ''}
+      <span class="text-counter" id="vw-counter"></span>
+    </div>
+    <div class="text-view ${isMd ? 'markdown-preview' : ''}" id="vw-text-view"></div>
+    <textarea class="text-editor" id="vw-editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>
+  `;
+
+  const view = body.querySelector('#vw-text-view');
+  const editor = body.querySelector('#vw-editor');
+  const counter = body.querySelector('#vw-counter');
+  const saveBtn = root.querySelector('#vw-save');
+  editor.value = text;
+
+  const updateCounter = () => {
+    const v = editor.value;
+    counter.textContent = `${v ? v.split('\n').length : 0} ln • ${v.length} ch`;
+  };
+  const markDirty = () => {
+    if (!current) return;
+    current.dirty = editor.value !== saved;
+    saveBtn.hidden = !current.dirty;
+  };
+  const sync = () => {
+    body.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+    view.hidden = mode !== 'view';
+    editor.hidden = mode !== 'edit';
+    if (mode === 'view') {
+      if (!editor.value.trim()) {
+        view.innerHTML = `<div class="text-empty">${escapeHtml(L('Tệp đang trống. Chạm "Sửa" để bắt đầu viết.', 'This file is empty. Tap "Edit" to start writing.'))}</div>`;
+      } else {
+        view.innerHTML = isMd ? renderMarkdownSafe(editor.value) : `<pre class="code-view">${escapeHtml(editor.value)}</pre>`;
+      }
+    }
+  };
+
+  editor.addEventListener('input', () => {
+    updateCounter();
+    markDirty();
+  });
+  body.querySelectorAll('[data-mode]').forEach((b) => {
+    b.addEventListener('click', () => {
+      mode = b.dataset.mode;
+      sync();
+      if (mode === 'edit') editor.focus();
+    });
+  });
+  body.querySelector('#vw-json')?.addEventListener('click', () => {
+    try {
+      editor.value = JSON.stringify(JSON.parse(editor.value), null, 2);
+      updateCounter();
+      markDirty();
+      sync();
+      showToast('JSON ✓', 'success');
+    } catch (err) {
+      showToast(`JSON Error: ${err.message}`, 'error');
+    }
+  });
+  saveBtn.addEventListener('click', async () => {
+    if (!current) return;
+    try {
+      const updated = await Storage.updateFileContent(current.item.id, editor.value);
+      saved = editor.value;
+      current.item = updated;
+      markDirty();
+      showToast(t('toastFileSaved'), 'success');
+      await ctx.refresh();
+    } catch (err) {
+      showToast(err.message || 'Save failed', 'error');
+    }
+  });
+
+  updateCounter();
+  sync();
+  if (mode === 'edit') setTimeout(() => editor.focus(), 60);
+}
+
+// ==========================================================================
+// ZIP page
+// ==========================================================================
+
+async function renderZip(body, blob, my) {
+  const item = current.item;
+  let parsed;
+  try {
+    parsed = await parseZip(blob);
+  } catch (err) {
+    if (my !== session) return;
+    body.innerHTML = `
+      <div class="viewer-state">
+        <div class="viewer-state-icon file-thumb archive">${Icons.archive(32)}</div>
+        <h2>${escapeHtml(L('Không đọc được tệp ZIP', 'Cannot read this ZIP'))}</h2>
+        <p>${escapeHtml(err?.message || '')}</p>
+        <div class="viewer-state-actions">
+          <button type="button" class="pill-btn solid" id="vw-zip-share">${escapeHtml(t('selShare'))}</button>
+        </div>
+      </div>
+    `;
+    body.querySelector('#vw-zip-share').addEventListener('click', () => current && ctx.share([current.item]));
+    return;
+  }
+  if (my !== session) return;
+
+  const files = parsed.entries.filter((e) => !e.isDir);
+  const destParent = item.parentId ?? null;
+
+  body.innerHTML = `
+    <div class="zip-wrap">
+      <div class="zip-summary">${escapeHtml(t('itemsCount', files.length))} • ${escapeHtml(formatBytes(item.size))}</div>
+      <div class="ios-card">
+        ${files.length === 0 ? `<div class="zip-empty">${escapeHtml(L('Tệp nén trống', 'Empty archive'))}</div>` : files.map((entry, idx) => {
+          const parts = entry.path.split('/');
+          const fname = parts.pop() || entry.path;
+          const dir = parts.join('/');
+          const cat = getFileCategory({ type: 'file', name: fname, mimeType: '' });
+          return `
+            <div class="file-row zip-row">
+              <div class="file-thumb ${cat}">${categoryIcon(cat, 19)}</div>
+              <div class="file-info">
+                <div class="file-name">${escapeHtml(fname)}</div>
+                <div class="file-sub">${dir ? `<span>${escapeHtml(dir)}/</span><span>•</span>` : ''}<span>${escapeHtml(formatBytes(entry.uncompressedSize))}</span></div>
+              </div>
+              <button type="button" class="pill-btn" data-extract-idx="${idx}" style="height:28px;font-size:11.5px;">${escapeHtml(L('Giải nén', 'Extract'))}</button>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  `;
+
+  body.querySelectorAll('[data-extract-idx]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const entry = files[Number(btn.dataset.extractIdx)];
+      try {
+        const raw = await extractZipEntry(parsed, entry);
+        const baseName = entry.path.split('/').pop() || 'extracted';
+        await Storage.saveFileBlob({
+          name: baseName,
+          blob: new Blob([raw], { type: Storage.guessMime(baseName) }),
+          parentId: destParent,
+        });
+        showToast(t('toastExtracted', 1), 'success');
+        await ctx.refresh();
+      } catch (err) {
+        showToast(err.message || 'Extract failed', 'error');
+      }
+    });
+  });
+
+  const extractAllBtn = root.querySelector('#vw-extract-all');
+  if (extractAllBtn && files.length) {
+    extractAllBtn.hidden = false;
+    extractAllBtn.addEventListener('click', async () => {
+      extractAllBtn.disabled = true;
+      try {
+        const folderName = splitFilename(item.name).base || 'Extracted';
+        const rootFolder = await Storage.createFolder(folderName, destParent);
+        const subMap = new Map();
+        let count = 0;
+        for (const entry of files) {
+          const parts = entry.path.split('/').filter(Boolean);
+          const filename = parts.pop();
+          if (!filename) continue;
+          let parentId = rootFolder.id;
+          let accPath = '';
+          for (const dirName of parts) {
+            accPath += `/${dirName}`;
+            if (!subMap.has(accPath)) {
+              const sub = await Storage.createFolder(dirName, parentId);
+              subMap.set(accPath, sub.id);
+            }
+            parentId = subMap.get(accPath);
+          }
+          const raw = await extractZipEntry(parsed, entry);
+          await Storage.saveFileBlob({
+            name: filename,
+            blob: new Blob([raw], { type: Storage.guessMime(filename) }),
+            parentId,
+          });
+          count++;
+        }
+        showToast(L(`Đã giải nén ${count} tệp vào thư mục "${rootFolder.name}"`, `Extracted ${count} file(s) into "${rootFolder.name}"`), 'success');
+        await ctx.refresh();
+      } catch (err) {
+        showToast(err.message || 'Extract failed', 'error');
+      } finally {
+        extractAllBtn.disabled = false;
+      }
+    });
+  }
+}
+
+// ==========================================================================
+// Files without an in-app preview
+// ==========================================================================
+
+function renderOther(body) {
+  const item = current.item;
+  const cat = getFileCategory(item);
+  body.innerHTML = `
+    <div class="viewer-state">
+      <div class="viewer-state-icon file-thumb ${cat}">${categoryIcon(cat, 34)}</div>
+      <h2 data-live-name>${escapeHtml(item.name)}</h2>
+      <p>${escapeHtml(item.mimeType || L('Tệp nhị phân', 'Binary file'))} • ${escapeHtml(formatBytes(item.size))}</p>
+      <p>${escapeHtml(L('FilesHelper chưa xem trước được loại tệp này. Bạn có thể mở bằng ứng dụng khác trên iPhone.', 'FilesHelper cannot preview this file type yet. You can open it in another app on your iPhone.'))}</p>
+      <div class="viewer-state-actions">
+        <button type="button" class="pill-btn solid" data-other="share">${Icons.share(15)} ${escapeHtml(L('Mở bằng ứng dụng khác', 'Open in another app'))}</button>
+        <button type="button" class="pill-btn" data-other="download">${Icons.download(15)} ${escapeHtml(L('Tải xuống', 'Download'))}</button>
+        <button type="button" class="pill-btn subtle" data-other="info">${Icons.info(15)} ${escapeHtml(L('Thông tin', 'Info'))}</button>
+      </div>
+    </div>
+  `;
+  body.querySelector('[data-other="share"]').addEventListener('click', () => current && ctx.share([current.item]));
+  body.querySelector('[data-other="download"]').addEventListener('click', () => current && ctx.share([current.item], true));
+  body.querySelector('[data-other="info"]').addEventListener('click', () => current && ctx.openInfo(current.item));
+}
