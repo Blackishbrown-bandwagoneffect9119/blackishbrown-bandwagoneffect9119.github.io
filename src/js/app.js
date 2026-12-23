@@ -83,9 +83,12 @@ function renderThumbInner(item, cat, thumb, kind = 'grid') {
 
   if (kind === 'yt') {
     const dur = cat === 'video' ? Thumbnails.formatDuration(thumb.duration) : '';
+    const pdfBadge = cat === 'pdf'
+      ? `<span class="thumb-badge pdf">PDF${thumb.pageCount > 0 ? ` · ${thumb.pageCount}p` : ''}</span>`
+      : '';
     return `
       <img src="${thumb.url}" alt="" loading="lazy" draggable="false" />
-      ${dur ? `<span class="yt-duration">${escapeHtml(dur)}</span>` : ''}
+      ${dur ? `<span class="yt-duration">${escapeHtml(dur)}</span>` : pdfBadge}
     `;
   }
 
@@ -2397,6 +2400,9 @@ function setupViewer() {
     getSiblingIds: (item) => sortItems(
       state.allItems.filter((i) => !i.trashed && (i.parentId ?? null) === (item.parentId ?? null))
     ).map((i) => i.id),
+    getAllFiles: () => sortItems(
+      state.allItems.filter((i) => !i.trashed && i.type === 'file')
+    ),
     renderThumb: (item, kind) => {
       const thumb = Thumbnails.getCachedThumbSync(item);
       return { html: renderThumbInner(item, getFileCategory(item), thumb, kind), ready: Boolean(thumb) };

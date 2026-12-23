@@ -401,65 +401,189 @@ function renderPlaybackError(host, kind) {
 }
 
 // ==========================================================================
-// Image page: full-screen, pinch / double-tap zoom, swipe prev/next, swipe down to close
+// Image page: iPhone Photos-grade 3-slide preloaded carousel
+// Full-screen, 1:1 horizontal swipe with live neighbor slides, flick velocity,
+// interruptible spring snap, pinch / double-tap zoom, swipe down to close
 // ==========================================================================
 
-function renderImage(body, blob, my) {
-  const item = current.item;
+const SLIDE_GAP = 20; // px black gutter between adjacent photos (like iOS Photos)
+
+function renderImage(body, initialBlob, my) {
+  const startItem = current.item;
   const imageIds = current.siblings.filter((id) => {
     const it = ctx.getItem(id);
     return it && !it.trashed && it.type === 'file' && getFileCategory(it) === 'image';
   });
-  if (!imageIds.includes(item.id)) imageIds.unshift(item.id);
-  const idx = imageIds.indexOf(item.id);
-  const thumb = Thumbnails.getCachedThumbSync(item);
+  if (!imageIds.includes(startItem.id)) imageIds.unshift(startItem.id);
+  let idx = imageIds.indexOf(startItem.id);
+
+  // Per-session LRU object-URL cache (keeps neighbors pre-decoded for 0ms swipes)
+  const urlCache = new Map();
+  const loadingPromises = new Map();
+
+  const initialUrl = URL.createObjectURL(initialBlob);
+  urlCache.set(startItem.id, initialUrl);
+
+  current.cleanups.push(() => {
+    urlCache.forEach((u) => URL.revokeObjectURL(u));
+    urlCache.clear();
+    loadingPromises.clear();
+  });
+
+  function evictFarUrls() {
+    const keep = new Set();
+    for (let d = -2; d <= 2; d++) {
+      const id = imageIds[idx + d];
+      if (id) keep.add(id);
+    }
+    for (const [id, url] of urlCache.entries()) {
+      if (!keep.has(id)) {
+        URL.revokeObjectURL(url);
+        urlCache.delete(id);
+      }
+    }
+  }
+
+  function fetchImageUrl(id) {
+    if (urlCache.has(id)) return Promise.resolve(urlCache.get(id));
+    if (loadingPromises.has(id)) return loadingPromises.get(id);
+    const it = ctx.getItem(id);
+    if (!it) return Promise.resolve(null);
+    const p = Storage.getBlob(it)
+      .then((blob) => {
+        if (!blob || my !== session) return null;
+        const url = URL.createObjectURL(blob);
+        urlCache.set(id, url);
+        return url;
+      })
+      .catch(() => null)
+      .finally(() => loadingPromises.delete(id));
+    loadingPromises.set(id, p);
+    return p;
+  }
 
   body.innerHTML = `
     <div class="img-stage" id="vw-stage">
-      ${thumb?.url ? `<img class="img-placeholder" src="${thumb.url}" alt="" draggable="false" />` : `<div class="viewer-loading"><span class="spinner"></span></div>`}
-      <img class="img-full" id="vw-img" alt="${escapeHtml(item.name)}" draggable="false" />
+      <div class="img-track" id="vw-track">
+        <div class="img-slide" data-role="prev"><div class="img-zoom-box"></div></div>
+        <div class="img-slide" data-role="curr"><div class="img-zoom-box"></div></div>
+        <div class="img-slide" data-role="next"><div class="img-zoom-box"></div></div>
+      </div>
       ${imageIds.length > 1 ? `
-        <button type="button" class="img-nav prev" data-nav="-1" aria-label="Previous" ${idx <= 0 ? 'disabled' : ''}>${Icons.chevronLeft(22)}</button>
-        <button type="button" class="img-nav next" data-nav="1" aria-label="Next" ${idx >= imageIds.length - 1 ? 'disabled' : ''}>${Icons.chevronRight(22)}</button>
-        <div class="img-counter">${idx + 1} / ${imageIds.length}</div>
+        <button type="button" class="img-nav prev" data-nav="-1" aria-label="Previous">${Icons.chevronLeft(22)}</button>
+        <button type="button" class="img-nav next" data-nav="1" aria-label="Next">${Icons.chevronRight(22)}</button>
+        <div class="img-counter" id="vw-counter">${idx + 1} / ${imageIds.length}</div>
       ` : ''}
     </div>
   `;
 
   const stage = body.querySelector('#vw-stage');
-  const img = body.querySelector('#vw-img');
+  const track = body.querySelector('#vw-track');
+  const btnPrev = body.querySelector('.img-nav.prev');
+  const btnNext = body.querySelector('.img-nav.next');
+  const counterEl = body.querySelector('#vw-counter');
 
-  const go = (step) => {
-    const targetId = imageIds[idx + step];
-    const next = targetId ? ctx.getItem(targetId) : null;
-    if (!next) return false;
-    openViewer(next, { siblings: current.siblings });
-    return true;
-  };
+  let prevSlide = track.querySelector('[data-role="prev"]');
+  let currSlide = track.querySelector('[data-role="curr"]');
+  let nextSlide = track.querySelector('[data-role="next"]');
 
-  img.addEventListener('load', () => {
-    if (my !== session) return;
-    img.classList.add('loaded');
-    stage.querySelectorAll('.img-placeholder, .viewer-loading').forEach((el) => el.remove());
-  });
-  img.addEventListener('error', () => {
-    if (my === session) renderPlaybackError(stage, 'image');
-  });
-  img.src = trackUrl(URL.createObjectURL(blob));
+  const getStride = () => (stage.clientWidth || window.innerWidth) + SLIDE_GAP;
 
-  stage.querySelectorAll('[data-nav]').forEach((b) => {
-    b.addEventListener('click', () => go(Number(b.dataset.nav)));
-  });
+  function positionSlides() {
+    const stride = getStride();
+    prevSlide.style.transform = `translate3d(${-stride}px, 0, 0)`;
+    currSlide.style.transform = 'translate3d(0px, 0, 0)';
+    nextSlide.style.transform = `translate3d(${stride}px, 0, 0)`;
+  }
 
-  current.cleanups.push(attachZoomPan(stage, img, {
-    onSwipe: (step) => go(step),
-    onTap: () => root?.classList.toggle('chrome-hidden'),
-    onDismiss: () => closeViewer(),
-  }));
-  current.keyNav = go;
-}
+  function populateSlide(slideEl, imageId) {
+    const box = slideEl.querySelector('.img-zoom-box');
+    if (!imageId) {
+      slideEl.dataset.imageId = '';
+      box.innerHTML = '';
+      box.style.transition = 'none';
+      box.style.transform = 'translate3d(0, 0, 0) scale(1)';
+      return;
+    }
+    if (slideEl.dataset.imageId === imageId && box.querySelector('.img-full')) {
+      return; // Already populated & decoded — zero flicker!
+    }
+    slideEl.dataset.imageId = imageId;
+    box.style.transition = 'none';
+    box.style.transform = 'translate3d(0, 0, 0) scale(1)';
 
-function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
+    const it = ctx.getItem(imageId);
+    const thumb = it ? Thumbnails.getCachedThumbSync(it) : null;
+    const cachedUrl = urlCache.get(imageId);
+
+    box.innerHTML = `
+      ${!cachedUrl && thumb?.url ? `<img class="img-placeholder" src="${thumb.url}" alt="" draggable="false" />` : ''}
+      ${!cachedUrl && !thumb?.url ? `<div class="viewer-loading"><span class="spinner"></span></div>` : ''}
+      <img class="img-full ${cachedUrl ? 'loaded' : ''}" alt="${escapeHtml(it?.name || '')}" draggable="false" />
+    `;
+    const imgEl = box.querySelector('.img-full');
+
+    const attachSrc = (url) => {
+      if (my !== session || slideEl.dataset.imageId !== imageId) return;
+      if (!url) {
+        if (slideEl === currSlide) renderPlaybackError(slideEl, 'image');
+        return;
+      }
+      const markReady = () => {
+        if (my !== session || slideEl.dataset.imageId !== imageId) return;
+        imgEl.classList.add('loaded');
+        box.querySelectorAll('.img-placeholder, .viewer-loading').forEach((el) => el.remove());
+      };
+      imgEl.addEventListener('error', () => {
+        if (my === session && slideEl === currSlide) renderPlaybackError(slideEl, 'image');
+      }, { once: true });
+      imgEl.src = url;
+      if (typeof imgEl.decode === 'function') {
+        imgEl.decode().then(markReady, () => {
+          if (imgEl.complete && imgEl.naturalWidth > 0) markReady();
+        });
+      } else if (imgEl.complete && imgEl.naturalWidth > 0) {
+        markReady();
+      } else {
+        imgEl.addEventListener('load', markReady, { once: true });
+      }
+    };
+
+    if (cachedUrl) {
+      attachSrc(cachedUrl);
+    } else {
+      fetchImageUrl(imageId).then(attachSrc);
+    }
+  }
+
+  function updateNavChrome() {
+    const it = ctx.getItem(imageIds[idx]);
+    if (it && current) {
+      current.item = it;
+      current.extraSub = '';
+      Hist.replace({ fhViewer: true }, viewHash(it.id));
+      updateChrome();
+    }
+    if (counterEl) counterEl.textContent = `${idx + 1} / ${imageIds.length}`;
+    if (btnPrev) btnPrev.disabled = idx <= 0;
+    if (btnNext) btnNext.disabled = idx >= imageIds.length - 1;
+  }
+
+  function preloadNeighbors() {
+    if (imageIds[idx + 1]) fetchImageUrl(imageIds[idx + 1]);
+    if (imageIds[idx - 1]) fetchImageUrl(imageIds[idx - 1]);
+    evictFarUrls();
+  }
+
+  // Initial mount of all 3 slides
+  positionSlides();
+  populateSlide(currSlide, imageIds[idx]);
+  populateSlide(prevSlide, imageIds[idx - 1] || null);
+  populateSlide(nextSlide, imageIds[idx + 1] || null);
+  updateNavChrome();
+  preloadNeighbors();
+
+  // ---- Interactive 60/120fps Touch & Spring Carousel Engine ----
   const pts = new Map();
   let s = 1;
   let tx = 0;
@@ -473,15 +597,25 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
   let lastTapPos = { x: 0, y: 0 };
   let tapTimer = null;
 
+  // Recent samples for accurate flick velocity (last ~70ms)
+  let samples = [];
+  let pendingCommit = null; // { step, timer, onEnd }
+
+  const getCurrBox = () => currSlide.querySelector('.img-zoom-box');
+  const getCurrImg = () => currSlide.querySelector('.img-full');
+
   const rel = (x, y) => {
     const r = stage.getBoundingClientRect();
     return { x: x - r.left - r.width / 2, y: y - r.top - r.height / 2 };
   };
 
-  const clamp = () => {
+  const clampZoom = () => {
     const sw = stage.clientWidth;
     const sh = stage.clientHeight;
-    const ratio = (img.naturalWidth || sw) / (img.naturalHeight || sh);
+    const img = getCurrImg();
+    const nw = img?.naturalWidth || sw;
+    const nh = img?.naturalHeight || sh;
+    const ratio = nw / nh;
     let dw = sw;
     let dh = sw / ratio;
     if (dh > sh) {
@@ -489,22 +623,24 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
       dw = sh * ratio;
     }
     const mx = Math.max(0, (dw * s - sw) / 2);
-    const my = Math.max(0, (dh * s - sh) / 2);
+    const myBounds = Math.max(0, (dh * s - sh) / 2);
     tx = Math.min(mx, Math.max(-mx, tx));
-    ty = Math.min(my, Math.max(-my, ty));
+    ty = Math.min(myBounds, Math.max(-myBounds, ty));
   };
 
-  const apply = (animate) => {
-    img.style.transition = animate ? 'transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1)' : 'none';
-    img.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
+  const applyZoom = (animate) => {
+    const box = getCurrBox();
+    if (!box) return;
+    box.style.transition = animate ? 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
+    box.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
   };
 
-  const reset = (animate = true) => {
+  const resetZoom = (animate = true) => {
     s = 1;
     tx = 0;
     ty = 0;
     stage.style.removeProperty('--dim');
-    apply(animate);
+    applyZoom(animate);
   };
 
   const zoomAt = (target, cx, cy) => {
@@ -519,36 +655,135 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
       tx = 0;
       ty = 0;
     }
-    clamp();
+    clampZoom();
+  };
+
+  const setTrackX = (x, durMs = 0) => {
+    track.style.transition = durMs > 0
+      ? `transform ${durMs}ms cubic-bezier(0.22, 1, 0.36, 1)`
+      : 'none';
+    track.style.transform = `translate3d(${x}px, 0, 0)`;
+  };
+
+  // Recycle DOM slides in-place after sliding to prev/next — ZERO flicker!
+  function finalizeShift(step) {
+    if (pendingCommit) {
+      clearTimeout(pendingCommit.timer);
+      track.removeEventListener('transitionend', pendingCommit.onEnd);
+      pendingCommit = null;
+    }
+    setTrackX(0, 0);
+
+    if (step === 1 && idx < imageIds.length - 1) {
+      idx += 1;
+      const recycled = prevSlide;
+      prevSlide = currSlide;
+      currSlide = nextSlide;
+      nextSlide = recycled;
+      prevSlide.dataset.role = 'prev';
+      currSlide.dataset.role = 'curr';
+      nextSlide.dataset.role = 'next';
+      positionSlides();
+      populateSlide(nextSlide, imageIds[idx + 1] || null);
+    } else if (step === -1 && idx > 0) {
+      idx -= 1;
+      const recycled = nextSlide;
+      nextSlide = currSlide;
+      currSlide = prevSlide;
+      prevSlide = recycled;
+      prevSlide.dataset.role = 'prev';
+      currSlide.dataset.role = 'curr';
+      nextSlide.dataset.role = 'next';
+      positionSlides();
+      populateSlide(prevSlide, imageIds[idx - 1] || null);
+    }
+
+    s = 1;
+    tx = 0;
+    ty = 0;
+    updateNavChrome();
+    preloadNeighbors();
+  }
+
+  function animateToStep(step, velocityPxPerMs = 0) {
+    if (pendingCommit) finalizeShift(pendingCommit.step);
+    const targetIdx = idx + step;
+    if (targetIdx < 0 || targetIdx >= imageIds.length) {
+      setTrackX(0, 260);
+      return false;
+    }
+    const stride = getStride();
+    const targetX = -step * stride;
+    const remaining = Math.abs(targetX - dragX);
+    const speed = Math.max(0.8, Math.abs(velocityPxPerMs));
+    const dur = Math.round(Math.max(180, Math.min(300, remaining / speed)));
+
+    const onEnd = (ev) => {
+      if (ev.target !== track || ev.propertyName !== 'transform') return;
+      finalizeShift(step);
+    };
+    const timer = setTimeout(() => finalizeShift(step), dur + 45);
+    pendingCommit = { step, timer, onEnd };
+    track.addEventListener('transitionend', onEnd);
+    // Ensure starting position is committed before transitioning
+    requestAnimationFrame(() => setTrackX(targetX, dur));
+    return true;
+  }
+
+  const go = (step) => {
+    if (pendingCommit) finalizeShift(pendingCommit.step);
+    if (idx + step < 0 || idx + step >= imageIds.length) return false;
+    if (s > 1.01) resetZoom(false);
+    dragX = 0;
+    return animateToStep(step, 1.4);
+  };
+
+  btnPrev?.addEventListener('click', () => go(-1));
+  btnNext?.addEventListener('click', () => go(1));
+  current.keyNav = go;
+
+  const computeVelocity = () => {
+    const now = performance.now();
+    while (samples.length > 2 && now - samples[0].t > 80) samples.shift();
+    if (samples.length < 2) return { vx: 0, vy: 0 };
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    const dt = Math.max(8, last.t - first.t);
+    return { vx: (last.x - first.x) / dt, vy: (last.y - first.y) / dt };
   };
 
   const handleTap = (e) => {
     const now = Date.now();
     const p = rel(e.clientX, e.clientY);
-    if (now - lastTap < 280 && Math.hypot(p.x - lastTapPos.x, p.y - lastTapPos.y) < 30) {
+    if (now - lastTap < 270 && Math.hypot(p.x - lastTapPos.x, p.y - lastTapPos.y) < 32) {
       clearTimeout(tapTimer);
       lastTap = 0;
-      if (s > 1.01) reset(true);
+      if (s > 1.01) resetZoom(true);
       else {
         zoomAt(2.5, p.x, p.y);
-        apply(true);
+        applyZoom(true);
       }
       return;
     }
     lastTap = now;
     lastTapPos = p;
     clearTimeout(tapTimer);
-    tapTimer = setTimeout(() => onTap(), 280);
+    tapTimer = setTimeout(() => root?.classList.toggle('chrome-hidden'), 260);
   };
 
   const onDown = (e) => {
     if (e.target.closest('button, .player-error')) return;
-    // Leave screen-edge swipes to the global Back / Forward gesture
     if (isInEdgeZone(e.clientX)) return;
+
+    // Allow rapid consecutive flicks by immediately finishing any in-flight snap
+    if (pendingCommit) finalizeShift(pendingCommit.step);
+
     try { stage.setPointerCapture(e.pointerId); } catch {}
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
     if (pts.size === 2) {
       const [a, b] = [...pts.values()];
+      setTrackX(0, 0);
       start = {
         dist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
         s, tx, ty,
@@ -558,8 +793,11 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
       moved = true;
     } else if (pts.size === 1) {
       start = { x: e.clientX, y: e.clientY, tx, ty };
+      samples = [{ x: e.clientX, y: e.clientY, t: performance.now() }];
       mode = null;
       moved = false;
+      dragX = 0;
+      dragY = 0;
     }
   };
 
@@ -577,33 +815,47 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
       s = ns;
       tx = mid.x - px * ns;
       ty = mid.y - py * ns;
-      clamp();
-      apply(false);
+      clampZoom();
+      applyZoom(false);
       return;
     }
 
     if (pts.size !== 1 || !start || start.x === undefined) return;
     const dx = e.clientX - start.x;
     const dy = e.clientY - start.y;
-    if (!moved && Math.hypot(dx, dy) > 8) {
+    samples.push({ x: e.clientX, y: e.clientY, t: performance.now() });
+    if (samples.length > 8) samples.shift();
+
+    if (!moved && Math.hypot(dx, dy) > 6) {
       moved = true;
-      if (s > 1.01) mode = 'pan';
-      else mode = Math.abs(dx) > Math.abs(dy) ? 'swipe' : (dy > 0 ? 'dismiss' : null);
+      if (s > 1.01) {
+        mode = 'pan';
+      } else if (Math.abs(dx) >= Math.abs(dy) * 0.85) {
+        mode = 'swipe';
+      } else if (dy > 0) {
+        mode = 'dismiss';
+      }
     }
+
     if (mode === 'pan') {
       tx = start.tx + dx;
       ty = start.ty + dy;
-      clamp();
-      apply(false);
+      clampZoom();
+      applyZoom(false);
     } else if (mode === 'swipe') {
-      dragX = dx;
-      img.style.transition = 'none';
-      img.style.transform = `translate3d(${dx}px, 0, 0)`;
+      const atStart = idx === 0 && dx > 0;
+      const atEnd = idx === imageIds.length - 1 && dx < 0;
+      // Native iOS rubber-band damping at gallery ends
+      dragX = (atStart || atEnd) ? dx * 0.28 : dx;
+      setTrackX(dragX, 0);
     } else if (mode === 'dismiss') {
       dragY = Math.max(0, dy);
-      img.style.transition = 'none';
-      img.style.transform = `translate3d(0, ${dragY}px, 0) scale(${1 - Math.min(dragY / 1400, 0.2)})`;
-      stage.style.setProperty('--dim', String(Math.max(0.35, 1 - dragY / 500)));
+      const box = getCurrBox();
+      if (box) {
+        box.style.transition = 'none';
+        box.style.transform = `translate3d(0, ${dragY}px, 0) scale(${1 - Math.min(dragY / 1300, 0.22)})`;
+      }
+      stage.style.setProperty('--dim', String(Math.max(0.25, 1 - dragY / 460)));
     }
   };
 
@@ -617,10 +869,10 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
         start = { x: p.x, y: p.y, tx, ty };
         mode = s > 1.01 ? 'pan' : null;
       } else if (pts.size === 0) {
-        if (s < 1.02) reset(true);
+        if (s < 1.02) resetZoom(true);
         else {
-          clamp();
-          apply(true);
+          clampZoom();
+          applyZoom(true);
         }
         mode = null;
         start = null;
@@ -629,19 +881,32 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
     }
     if (pts.size > 0) return;
 
+    const { vx, vy } = computeVelocity();
+
     if (e.type !== 'pointercancel') {
       if (mode === 'swipe') {
-        const navigated = Math.abs(dragX) > 60 && onSwipe(dragX < 0 ? 1 : -1);
-        if (!navigated) reset(true);
+        const stride = getStride();
+        const goNext = idx < imageIds.length - 1 && (dragX < -stride * 0.22 || (vx < -0.32 && dragX < -22));
+        const goPrev = idx > 0 && (dragX > stride * 0.22 || (vx > 0.32 && dragX > 22));
+        if (goNext) {
+          animateToStep(1, vx);
+        } else if (goPrev) {
+          animateToStep(-1, vx);
+        } else {
+          setTrackX(0, 260);
+        }
       } else if (mode === 'dismiss') {
-        if (dragY > 110) onDismiss();
-        else reset(true);
+        if (dragY > 105 || (vy > 0.48 && dragY > 40)) closeViewer();
+        else resetZoom(true);
       } else if (!moved) {
         handleTap(e);
       }
-    } else if (mode === 'swipe' || mode === 'dismiss') {
-      reset(true);
+    } else if (mode === 'swipe') {
+      setTrackX(0, 220);
+    } else if (mode === 'dismiss') {
+      resetZoom(true);
     }
+
     mode = null;
     start = null;
     dragX = 0;
@@ -650,8 +915,9 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
 
   const preventGesture = (e) => e.preventDefault();
   const onResize = () => {
-    clamp();
-    apply(false);
+    positionSlides();
+    clampZoom();
+    applyZoom(false);
   };
 
   stage.addEventListener('pointerdown', onDown);
@@ -661,29 +927,46 @@ function attachZoomPan(stage, img, { onSwipe, onTap, onDismiss }) {
   stage.addEventListener('gesturestart', preventGesture);
   window.addEventListener('resize', onResize);
 
-  return () => {
+  current.cleanups.push(() => {
     clearTimeout(tapTimer);
+    if (pendingCommit) {
+      clearTimeout(pendingCommit.timer);
+      track.removeEventListener('transitionend', pendingCommit.onEnd);
+    }
     stage.removeEventListener('pointerdown', onDown);
     stage.removeEventListener('pointermove', onMove);
     stage.removeEventListener('pointerup', onUp);
     stage.removeEventListener('pointercancel', onUp);
     stage.removeEventListener('gesturestart', preventGesture);
     window.removeEventListener('resize', onResize);
-  };
+  });
 }
 
 // ==========================================================================
 // Video / Audio page (YouTube-style: player, title, action chips, Up next)
+// Shows ALL other items in the folder (videos + photos + PDFs + docs), with
+// clean filter pills and smart fallback to other vault files when needed.
 // ==========================================================================
 
-function renderUpNextItem(it, kind) {
+function renderUpNextItem(it) {
+  const cat = getFileCategory(it);
   const th = ctx.renderThumb(it, 'yt');
+  const typeLabel = {
+    video: 'Video',
+    audio: L('Âm thanh', 'Audio'),
+    image: L('Ảnh', 'Photo'),
+    pdf: 'PDF',
+    archive: 'ZIP',
+    code: L('Văn bản', 'Text'),
+    doc: L('Tài liệu', 'Doc'),
+    other: L('Tệp', 'File'),
+  }[cat] || '';
   return `
     <button type="button" class="upnext-item" data-open-id="${it.id}">
-      <span class="upnext-thumb ${kind}" data-thumb-id="${it.id}" data-thumb-kind="yt" ${th.ready ? 'data-thumb-ready="1"' : ''}>${th.html}</span>
+      <span class="upnext-thumb ${cat}" data-thumb-id="${it.id}" data-thumb-kind="yt" ${th.ready ? 'data-thumb-ready="1"' : ''}>${th.html}</span>
       <span class="upnext-body">
         <span class="upnext-name">${escapeHtml(it.name)}</span>
-        <span class="upnext-meta">${escapeHtml(formatBytes(it.size))} • ${escapeHtml(formatDate(it.updatedAt))}</span>
+        <span class="upnext-meta">${escapeHtml(typeLabel)} • ${escapeHtml(formatBytes(it.size))} • ${escapeHtml(formatDate(it.updatedAt))}</span>
       </span>
     </button>
   `;
@@ -692,16 +975,50 @@ function renderUpNextItem(it, kind) {
 function renderTimeMedia(body, blob, kind, my) {
   const item = current.item;
   const isVideo = kind === 'video';
-  const sameKind = current.siblings
+
+  // Gather sibling files from the active list; if only 1 item was passed, also
+  // check the item's parent folder so we never miss neighboring files.
+  let siblingPool = current.siblings
     .map((id) => ctx.getItem(id))
-    .filter((it) => it && !it.trashed && it.type === 'file' && getFileCategory(it) === kind);
-  const pos = sameKind.findIndex((it) => it.id === item.id);
-  const upNext = pos >= 0
-    ? [...sameKind.slice(pos + 1), ...sameKind.slice(0, pos)]
-    : sameKind.filter((it) => it.id !== item.id);
+    .filter((it) => it && !it.trashed && it.type === 'file');
+
+  if (siblingPool.length <= 1) {
+    const folderIds = ctx.getSiblingIds(item);
+    siblingPool = folderIds
+      .map((id) => ctx.getItem(id))
+      .filter((it) => it && !it.trashed && it.type === 'file');
+    if (siblingPool.length > 1) {
+      current.siblings = folderIds;
+    }
+  }
+
+  let fromVaultFallback = false;
+  if (siblingPool.filter((it) => it.id !== item.id).length === 0 && typeof ctx.getAllFiles === 'function') {
+    const vaultFiles = ctx.getAllFiles().filter((it) => it.id !== item.id);
+    if (vaultFiles.length > 0) {
+      siblingPool = [item, ...vaultFiles];
+      fromVaultFallback = true;
+    }
+  }
+
+  // Order same-kind items right after the current item (YouTube playlist order),
+  // followed by all other files (photos, PDFs, docs, archives...) in the folder.
+  const sameKindAll = siblingPool.filter((it) => getFileCategory(it) === kind);
+  const pos = sameKindAll.findIndex((it) => it.id === item.id);
+  const sameKindNext = pos >= 0
+    ? [...sameKindAll.slice(pos + 1), ...sameKindAll.slice(0, pos)]
+    : sameKindAll.filter((it) => it.id !== item.id);
+
+  const otherFiles = siblingPool.filter((it) => it.id !== item.id && getFileCategory(it) !== kind);
+  const allNext = [...sameKindNext, ...otherFiles];
 
   const thumb = Thumbnails.getCachedThumbSync(item);
   const ratio = thumb?.width > 0 && thumb?.height > 0 ? thumb.width / thumb.height : 16 / 9;
+
+  const showFilterPills = sameKindNext.length > 0 && otherFiles.length > 0;
+  const sectionHeading = fromVaultFallback
+    ? L('Các mục khác trong kho tệp', 'More in your vault')
+    : L('Tiếp theo trong thư mục', 'Up next in this folder');
 
   body.innerHTML = `
     <div class="video-layout">
@@ -731,10 +1048,21 @@ function renderTimeMedia(body, blob, kind, my) {
           <button type="button" class="chip-btn danger" data-act="trash">${Icons.trash(16)}<span>${escapeHtml(t('selDelete'))}</span></button>
         </div>
       </div>
-      ${upNext.length ? `
-        <section class="upnext">
-          <h2 class="upnext-title">${escapeHtml(L('Tiếp theo trong thư mục', 'Up next in this folder'))} <span>${upNext.length}</span></h2>
-          ${upNext.map((it) => renderUpNextItem(it, kind)).join('')}
+      ${allNext.length ? `
+        <section class="upnext" id="vw-upnext">
+          <div class="upnext-head">
+            <h2 class="upnext-title">${escapeHtml(sectionHeading)} <span>${allNext.length}</span></h2>
+            ${showFilterPills ? `
+              <div class="upnext-filters" role="tablist">
+                <button type="button" class="upnext-filter active" data-uf="all">${escapeHtml(L('Tất cả', 'All'))} (${allNext.length})</button>
+                <button type="button" class="upnext-filter" data-uf="same">${escapeHtml(isVideo ? 'Video' : L('Âm thanh', 'Audio'))} (${sameKindNext.length})</button>
+                <button type="button" class="upnext-filter" data-uf="other">${escapeHtml(L('Ảnh & Tệp khác', 'Photos & Other'))} (${otherFiles.length})</button>
+              </div>
+            ` : ''}
+          </div>
+          <div class="upnext-list" id="vw-upnext-list">
+            ${allNext.map((it) => renderUpNextItem(it)).join('')}
+          </div>
         </section>
       ` : ''}
     </div>
@@ -794,13 +1122,31 @@ function renderTimeMedia(body, blob, kind, my) {
     });
   });
 
-  body.querySelectorAll('[data-open-id]').forEach((b) => {
-    b.addEventListener('click', () => {
-      const it = ctx.getItem(b.dataset.openId);
-      if (it) openViewer(it, { siblings: current.siblings });
+  const upnextListEl = body.querySelector('#vw-upnext-list');
+  const bindUpNextClicks = () => {
+    if (!upnextListEl) return;
+    upnextListEl.querySelectorAll('[data-open-id]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const it = ctx.getItem(b.dataset.openId);
+        if (it) openViewer(it, { siblings: fromVaultFallback ? siblingPool.map((x) => x.id) : current.siblings });
+      });
+    });
+    ctx.hydrateThumbs(upnextListEl);
+  };
+
+  body.querySelectorAll('[data-uf]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      body.querySelectorAll('[data-uf]').forEach((x) => x.classList.toggle('active', x === btn));
+      const mode = btn.dataset.uf;
+      const list = mode === 'same' ? sameKindNext : (mode === 'other' ? otherFiles : allNext);
+      if (upnextListEl) {
+        upnextListEl.innerHTML = list.map((it) => renderUpNextItem(it)).join('');
+        bindUpNextClicks();
+      }
     });
   });
-  ctx.hydrateThumbs(body);
+
+  bindUpNextClicks();
 }
 
 // ==========================================================================
